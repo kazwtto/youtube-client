@@ -199,6 +199,7 @@ pub struct TabSettings {
     pub auto_sleep_minutes: u32,
     pub confirm_close_with_multiple: bool,
     pub default_isolated: bool,
+    pub independent_history: bool,
 }
 
 impl Default for TabSettings {
@@ -211,6 +212,7 @@ impl Default for TabSettings {
             auto_sleep_minutes: 30,
             confirm_close_with_multiple: false,
             default_isolated: false,
+            independent_history: false,
         }
     }
 }

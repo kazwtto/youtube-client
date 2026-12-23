@@ -41,6 +41,7 @@ export class Router {
     if (!route) return;
 
     const navigation = ++this.navigation;
+    const previousId = this.current;
     const changedRoute = id !== this.current;
     this.current = id;
 
@@ -75,13 +76,6 @@ export class Router {
         await rendering;
         if (navigation !== this.navigation) return;
       }
-      if (changedRoute) {
-        if (route.beforeActivate) {
-          await route.beforeActivate(targetContainer);
-          if (navigation !== this.navigation) return;
-        }
-        targetContainer.dispatchEvent(new CustomEvent("page:activated", { bubbles: true }));
-      }
     }
 
     const activateTarget = (): void => {
@@ -91,9 +85,28 @@ export class Router {
 
     let entryAnimationTarget: HTMLElement | undefined;
 
+    if (changedRoute && route.beforeActivate) {
+      await route.beforeActivate(targetContainer);
+      if (navigation !== this.navigation) return;
+    }
+    if (changedRoute) targetContainer.dispatchEvent(new CustomEvent("page:activated", { bubbles: true }));
+
     // Keep the current launcher page painted until the destination is ready.
     // Local pages enter only after their webview is in front of YouTube.
     if (!route.preservePreviousUntilActivated) {
+      const outgoing = this.containers.get(previousId);
+      if (changedRoute && outgoing && !outgoing.hidden && id !== "home") {
+        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        if (!reduced) {
+          const animation = outgoing.animate(
+            [{ opacity: 1, transform: "translateY(0)" }, { opacity: 0, transform: "translateY(-3px)" }],
+            { duration: 90, easing: "ease-in", fill: "both" },
+          );
+          await animation.finished.catch(() => undefined);
+          animation.cancel();
+          if (navigation !== this.navigation) return;
+        }
+      }
       activateTarget();
       if (id !== "home" && changedRoute) {
         targetContainer.classList.remove("page-container--enter");

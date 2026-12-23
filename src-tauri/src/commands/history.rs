@@ -5,12 +5,17 @@ use crate::core::state::AppState;
 use crate::history::{HistoryEntry, HistoryQuery};
 
 fn active_profile_id(state: &AppState) -> String {
+    let independent = independent_history(state);
     state
         .tabs
         .lock()
         .ok()
-        .map(|manager| manager.active_history_scope().to_string())
+        .map(|manager| manager.active_history_scope(independent).to_string())
         .unwrap_or_else(|| crate::tabs::DEFAULT_HISTORY_SCOPE.to_string())
+}
+
+fn independent_history(state: &AppState) -> bool {
+    state.settings.read().ok().is_some_and(|store| store.snapshot().tabs.independent_history)
 }
 
 #[tauri::command]
@@ -41,16 +46,22 @@ pub async fn history_resume_position(
         )));
     }
 
+    let independent = independent_history(&state);
+    let source_label = webview.label();
     let profile_id = state
         .tabs
         .lock()
         .ok()
         .and_then(|manager| {
             manager
-                .tab_by_label(webview.label())
-                .map(|t| t.history_scope().to_string())
-        })
-        .unwrap_or_else(|| active_profile_id(&state));
+                .tab_by_label(source_label)
+                .map(|t| t.history_scope(independent).to_string())
+        });
+    let profile_id = match profile_id {
+        Some(id) => id,
+        None if source_label.starts_with("yt-tab-") => return Ok(None),
+        None => active_profile_id(&state),
+    };
 
     state.history.resume_position(&video_id, &profile_id).await
 }

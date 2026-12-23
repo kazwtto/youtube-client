@@ -1,4 +1,7 @@
 export const en = {
+  "history.confirmClearSelected": "Clear the selected history? This can't be undone.",
+  "tabs.independentHistory": "Separate history for each tab",
+  "tabs.independentHistoryHint": "New watch activity and resume positions are saved per tab.",
   "nav.watch": "Watch",
   "nav.history": "History",
   "nav.extensions": "Extensions",
@@ -193,6 +196,9 @@ export const en = {
   "extensions.installedCount": "{count} extension(s) added successfully!",
   "extensions.installedMultiple": "{count} extensions installed successfully!",
   "extensions.noneInstalled": "No valid extensions were found in those files.",
+  "extensions.quickActions": "Extension actions",
+  "extensions.manage": "Manage extensions",
+  "extensions.configure": "Configure {name}",
 
   "menu.title": "Account menu",
   "menu.myAccount": "My account",

@@ -22,6 +22,7 @@ pub struct ExtensionSummary {
     pub enabled: bool,
     pub has_chromium_manifest: bool,
     pub has_ytapp_manifest: bool,
+    pub has_options_page: bool,
     pub path: String,
 }
 
@@ -330,6 +331,7 @@ impl ExtensionService {
             .unwrap_or_default();
 
         Ok(Some(ExtensionSummary {
+            has_options_page: chromium.as_ref().and_then(|m| m.options_page()).is_some_and(|page| safe_options_page(&target_dir, page)),
             enabled: !disabled.contains(&id),
             has_chromium_manifest: chromium.is_some(),
             has_ytapp_manifest: ytapp.is_some(),
@@ -362,6 +364,20 @@ impl ExtensionService {
 
         None
     }
+}
+
+pub fn options_page_path(extension: &ExtensionSummary) -> AppResult<PathBuf> {
+    let root = PathBuf::from(&extension.path);
+    let manifest = read_chromium_manifest(&root.join("manifest.json"))?
+        .ok_or_else(|| AppError::Validation("extension has no Chromium manifest".into()))?;
+    let page = manifest.options_page().ok_or_else(|| AppError::NotFound("extension options page".into()))?;
+    if !safe_options_page(&root, page) { return Err(AppError::Validation("invalid extension options page".into())); }
+    Ok(root.join(page))
+}
+
+fn safe_options_page(root: &Path, page: &str) -> bool {
+    let path = Path::new(page);
+    !page.is_empty() && !page.contains(':') && !path.is_absolute() && !path.components().any(|part| matches!(part, std::path::Component::ParentDir)) && root.join(path).is_file()
 }
 
 fn resolve_id(ytapp: &Option<YtappManifest>, path: &Path) -> String {

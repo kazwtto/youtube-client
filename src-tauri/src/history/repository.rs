@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::SqlitePool;
+use tokio::sync::OnceCell;
 
 use crate::core::error::{AppError, AppResult};
 use crate::rpc::model::now_millis;
@@ -12,14 +13,25 @@ use super::model::{HistoryEntry, HistoryQuery, WatchEventInput};
 /// SQLite history repository. `SqlitePool` is cloneable and thread-safe.
 #[derive(Clone)]
 pub struct HistoryRepository {
-    pool: SqlitePool,
+    path: std::path::PathBuf,
+    pool: OnceCell<SqlitePool>,
 }
 
 impl HistoryRepository {
-    /// Opens (creating if necessary) the database and applies migrations.
+    /// Defers opening SQLite and applying migrations until history is first used.
+    pub fn new(path: &Path) -> Self {
+        Self { path: path.to_path_buf(), pool: OnceCell::new() }
+    }
+
+    /// Compatibility constructor; database work is lazy despite being async.
     pub async fn connect(path: &Path) -> AppResult<Self> {
+        Ok(Self::new(path))
+    }
+
+    async fn pool(&self) -> AppResult<&SqlitePool> {
+        self.pool.get_or_try_init(|| async {
         let options = SqliteConnectOptions::new()
-            .filename(path)
+            .filename(&self.path)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -36,11 +48,13 @@ impl HistoryRepository {
             .await
             .map_err(|error| AppError::Database(error.to_string()))?;
 
-        Ok(Self { pool })
+        Ok(pool)
+        }).await.map_err(|error: AppError| error)
     }
 
     /// Lists history aggregated by video, with optional title/channel search and profile scope.
     pub async fn list(&self, query: HistoryQuery) -> AppResult<Vec<HistoryEntry>> {
+        let pool = self.pool().await?;
         let limit = query.limit.clamp(1, 500);
         let offset = query.offset.max(0);
         let trimmed_search = query.search.trim();
@@ -85,7 +99,7 @@ impl HistoryRepository {
             .bind(profile_filter)
             .bind(limit)
             .bind(offset)
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?
         } else {
             sqlx::query_as::<_, HistoryEntry>(
@@ -122,7 +136,7 @@ impl HistoryRepository {
             .bind(offset)
             .bind(all_profiles)
             .bind(profile_filter)
-            .fetch_all(&self.pool)
+            .fetch_all(pool)
             .await?
         };
 
@@ -131,6 +145,7 @@ impl HistoryRepository {
 
     /// Returns the latest useful resume point for a video within a profile.
     pub async fn resume_position(&self, video_id: &str, profile_id: &str) -> AppResult<Option<f64>> {
+        let pool = self.pool().await?;
         let progress = sqlx::query_as::<_, (f64, Option<f64>)>(
             r#"
             SELECT latest.position_secs, v.duration_secs
@@ -143,7 +158,7 @@ impl HistoryRepository {
         )
         .bind(video_id)
         .bind(profile_id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(pool)
         .await?;
 
         let Some((position, duration)) = progress else {
@@ -161,6 +176,7 @@ impl HistoryRepository {
 
     /// Records a playback event, updating the video metadata.
     pub async fn record(&self, event: WatchEventInput) -> AppResult<()> {
+        let pool = self.pool().await?;
         let watched_at = event.watched_at.unwrap_or_else(now_millis);
 
         sqlx::query(
@@ -181,7 +197,7 @@ impl HistoryRepository {
         .bind(event.duration_secs)
         .bind(&event.thumbnail_url)
         .bind(watched_at)
-        .execute(&self.pool)
+        .execute(pool)
         .await?;
 
         sqlx::query(
@@ -197,7 +213,7 @@ impl HistoryRepository {
         .bind(event.watched_secs.unwrap_or_default())
         .bind(&event.session_key)
         .bind(&event.profile_id)
-        .execute(&self.pool)
+        .execute(pool)
         .await?;
 
         Ok(())
@@ -205,10 +221,11 @@ impl HistoryRepository {
 
     /// Updates progress for the active playback session.
     pub async fn update_progress(&self, event: WatchEventInput) -> AppResult<()> {
+        let pool = self.pool().await?;
         let Some(session_key) = event.session_key.as_deref() else {
             return Err(AppError::Validation("watch session key is missing".into()));
         };
-        let mut tx = self.pool.begin().await?;
+        let mut tx = pool.begin().await?;
         let watched_at = now_millis();
 
         sqlx::query(
@@ -243,7 +260,8 @@ impl HistoryRepository {
 
     /// Adds imported browser history without duplicating videos already saved.
     pub async fn import_browser_history(&self, events: Vec<WatchEventInput>) -> AppResult<usize> {
-        let mut tx = self.pool.begin().await?;
+        let pool = self.pool().await?;
+        let mut tx = pool.begin().await?;
         let mut imported = 0;
 
         for event in events {
@@ -285,8 +303,9 @@ impl HistoryRepository {
 
     /// Removes a video's events for a profile (or all profiles) and prunes orphan video metadata.
     pub async fn delete(&self, id: &str, profile_id: Option<&str>) -> AppResult<()> {
+        let pool = self.pool().await?;
         if let Some(pid) = profile_id.filter(|value| !value.is_empty() && *value != "all") {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = pool.begin().await?;
             sqlx::query("DELETE FROM watch_events WHERE video_id = ?1 AND profile_id = ?2")
                 .bind(id)
                 .bind(pid)
@@ -302,7 +321,7 @@ impl HistoryRepository {
         } else {
             sqlx::query("DELETE FROM videos WHERE id = ?1")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(pool)
                 .await?;
         }
         Ok(())
@@ -310,8 +329,9 @@ impl HistoryRepository {
 
     /// Clears history for a profile (or all profiles) and prunes orphan video metadata.
     pub async fn clear(&self, profile_id: Option<&str>) -> AppResult<()> {
+        let pool = self.pool().await?;
         if let Some(pid) = profile_id.filter(|value| !value.is_empty() && *value != "all") {
-            let mut tx = self.pool.begin().await?;
+            let mut tx = pool.begin().await?;
             sqlx::query("DELETE FROM watch_events WHERE profile_id = ?1")
                 .bind(pid)
                 .execute(&mut *tx)
@@ -324,10 +344,10 @@ impl HistoryRepository {
             tx.commit().await?;
         } else {
             sqlx::query("DELETE FROM watch_events")
-                .execute(&self.pool)
+                .execute(pool)
                 .await?;
             sqlx::query("DELETE FROM videos")
-                .execute(&self.pool)
+                .execute(pool)
                 .await?;
         }
         Ok(())

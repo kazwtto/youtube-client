@@ -152,8 +152,11 @@ export function createShell(root: HTMLElement): void {
     failed={loadingFailed}
     retry={() => {
       youtubeLoading = true;
+      setLoadingFailed(false);
       syncLoading();
-      void api.ytNavigate("reload");
+      void api.ytNavigate("reload").catch(() => {
+        if (youtubeLoading) setLoadingFailed(true);
+      });
     }}
   />, loading);
 

@@ -1,6 +1,9 @@
 import type { TranslationKey } from "./en";
 
 export const ptBR: Record<TranslationKey, string> = {
+  "history.confirmClearSelected": "Limpar o histórico selecionado? Esta ação não pode ser desfeita.",
+  "tabs.independentHistory": "Histórico separado por aba",
+  "tabs.independentHistoryHint": "Novas visualizações e posições de retomada são salvas por aba.",
   "nav.watch": "Assistir",
   "nav.history": "Histórico",
   "nav.extensions": "Extensões",
@@ -195,6 +198,9 @@ export const ptBR: Record<TranslationKey, string> = {
   "extensions.installedCount": "{count} extensão(ões) adicionada(s) com sucesso!",
   "extensions.installedMultiple": "{count} extensões instaladas com sucesso!",
   "extensions.noneInstalled": "Nenhuma extensão válida encontrada nos arquivos.",
+  "extensions.quickActions": "Ações das extensões",
+  "extensions.manage": "Gerenciar extensões",
+  "extensions.configure": "Configurar {name}",
 
   "menu.title": "Menu da conta",
   "menu.myAccount": "Minha Conta",

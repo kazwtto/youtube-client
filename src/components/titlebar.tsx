@@ -12,6 +12,7 @@ import { api, type AppSettings, type AuthSnapshot, type RpcStatus, type TabSessi
 import { setUiElevationSource } from "../lib/elevation";
 import { animateFadeScaleIn, animateMotion, isMotionEnabled, playElementMotion, stopElementMotion } from "../lib/motion";
 import { FloatingMenu } from "./floating-menu";
+import { ExtensionQuickMenu } from "./extension-quick-menu";
 import { Icon, type IconName, type YoutubeIconName } from "./icons";
 
 export interface TitlebarActions {
@@ -112,6 +113,8 @@ function TitlebarContent(props: { actions: TitlebarActions; bar: HTMLElement; st
   const [avatarFailed, setAvatarFailed] = createSignal(false);
   const [menuAvatarFailed, setMenuAvatarFailed] = createSignal(false);
   const [activeMenu, setActiveMenu] = createSignal<TitlebarMenuKind>(null);
+  const [extensionMenuOpen, setExtensionMenuOpen] = createSignal(false);
+  let extensionMenuAnchor: HTMLButtonElement | undefined;
   const [canGoBack, setCanGoBack] = createSignal(false);
   const [canGoForward, setCanGoForward] = createSignal(false);
   const [voiceActive, setVoiceActive] = createSignal(false);
@@ -768,6 +771,13 @@ function TitlebarContent(props: { actions: TitlebarActions; bar: HTMLElement; st
       aria-current={state.active() === tab.id ? "page" : undefined}
       role={iconOnly ? undefined : "tab"}
       onClick={() => props.actions.onNavigate(tab.id)}
+      onContextMenu={(event) => {
+        if (tab.id !== "extensions") return;
+        event.preventDefault();
+        setActiveMenu(null);
+        extensionMenuAnchor = event.currentTarget;
+        setExtensionMenuOpen(true);
+      }}
     >
       <Show when={iconOnly} fallback={
         <>
@@ -983,6 +993,7 @@ function TitlebarContent(props: { actions: TitlebarActions; bar: HTMLElement; st
         <For each={APP_SECTIONS}>{(tab) => renderTabButton(tab, true)}</For>
         <span class="titlebar__tab-indicator" aria-hidden="true" />
       </div>
+      <ExtensionQuickMenu open={extensionMenuOpen} anchor={() => extensionMenuAnchor} onClose={() => setExtensionMenuOpen(false)} onManage={() => { setExtensionMenuOpen(false); props.actions.onNavigate("extensions"); }} />
       <button
         type="button"
         class="titlebar__button titlebar__sections-menu"

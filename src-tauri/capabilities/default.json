@@ -38,6 +38,7 @@
     "allow-extensions-install",
     "allow-extensions-uninstall",
     "allow-extensions-set-enabled",
+    "allow-extensions-open-options",
     "allow-rpc-status",
     "allow-history-list",
     "allow-history-clear",

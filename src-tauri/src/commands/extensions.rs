@@ -7,7 +7,7 @@ use tauri::{Emitter, Manager, State};
 use crate::core::error::{AppError, AppResult};
 use crate::core::events;
 use crate::core::state::AppState;
-use crate::extensions::{apply_runtime, ExtensionSummary};
+use crate::extensions::{apply_runtime, service::options_page_path, ExtensionSummary};
 use crate::window::layout::reload_youtube;
 
 #[tauri::command]
@@ -22,6 +22,55 @@ pub fn extensions_list(state: State<'_, AppState>) -> AppResult<Vec<ExtensionSum
     };
 
     state.extensions.list(&disabled)
+}
+
+#[tauri::command]
+pub async fn extensions_open_options(window: tauri::Window, state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let extensions = state.extensions.list(&disabled_set(&state)?)?;
+    let extension = extensions.iter().find(|item| item.id == id && item.enabled)
+        .ok_or_else(|| AppError::NotFound("enabled extension".into()))?;
+    if extensions.iter().filter(|item| item.enabled && item.name == extension.name).count() != 1 {
+        return Err(AppError::Validation("multiple enabled extensions share this name".into()));
+    }
+    let path = options_page_path(extension)?;
+    let relative = path.strip_prefix(&extension.path).map_err(|_| AppError::Validation("invalid extension options page path".into()))?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    #[cfg(not(windows))]
+    return Err(AppError::Other("extension options are only supported on Windows".into()));
+    #[cfg(windows)]
+    {
+        let tab = state.tabs.lock().map_err(|_| AppError::State("tabs unavailable".into()))?
+            .active_tab().cloned()
+            .ok_or_else(|| AppError::NotFound("active YouTube tab".into()))?;
+        let webview = window.get_webview(&tab.webview_label)
+            .ok_or_else(|| AppError::NotFound("active YouTube webview".into()))?;
+        let name = extension.name.clone();
+        let browser_id = tauri::async_runtime::spawn_blocking(move || {
+            crate::extensions::runtime::extension_id(&webview, &name)
+        }).await.map_err(|error| AppError::Other(error.to_string()))??;
+        let profile_dir = state.paths.tab_webview_dir(&tab.id, tab.isolated);
+        let mut target = tauri::Url::parse(&format!("chrome-extension://{browser_id}/"))
+            .map_err(|error| AppError::Validation(format!("invalid extension options URL: {error}")))?;
+        target.path_segments_mut()
+            .map_err(|_| AppError::Validation("invalid extension options URL".into()))?
+            .extend(relative.split('/'));
+        let origin = format!("chrome-extension://{browser_id}");
+        let profile = if tab.isolated { tab.id.as_str() } else { "shared" };
+        let label = format!("extension-options-{profile}-{browser_id}");
+        if let Some(existing) = window.app_handle().get_webview_window(&label) {
+            existing.set_focus().map_err(AppError::from)?;
+            return Ok(());
+        }
+        tauri::webview::WebviewWindowBuilder::new(&window, &label, tauri::WebviewUrl::External(target))
+            .title(format!("{} — Extension settings", extension.name))
+            .inner_size(640.0, 520.0)
+            .data_directory(profile_dir)
+            .browser_extensions_enabled(true)
+            .on_navigation(move |url| url.scheme() == "chrome-extension" && url.host_str() == Some(browser_id.as_str()) && url.as_str().starts_with(&origin))
+            .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+            .build().map_err(AppError::from)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

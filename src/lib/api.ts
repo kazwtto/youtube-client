@@ -105,12 +105,14 @@ export interface TabSettings {
   autoSleepMinutes: number;
   confirmCloseWithMultiple: boolean;
   defaultIsolated: boolean;
+  independentHistory: boolean;
 }
 
 export interface TabState {
   id: string;
   webviewLabel: string;
   isolated: boolean;
+  historyProfileId?: string | null;
   title: string;
   url: string;
   thumbnailUrl: string | null;
@@ -190,6 +192,7 @@ export interface ExtensionSummary {
   enabled: boolean;
   hasChromiumManifest: boolean;
   hasYtappManifest: boolean;
+  hasOptionsPage: boolean;
   path: string;
 }
 
@@ -278,6 +281,9 @@ export const api = {
 
   extensionsSetEnabled: (id: string, enabled: boolean): Promise<ExtensionSummary[]> =>
     invoke<ExtensionSummary[]>("extensions_set_enabled", { id, enabled }),
+
+  extensionsOpenOptions: (id: string): Promise<void> =>
+    invoke<void>("extensions_open_options", { id }),
 
   rpcStatus: (): Promise<RpcStatus> => invoke<RpcStatus>("rpc_status"),
 

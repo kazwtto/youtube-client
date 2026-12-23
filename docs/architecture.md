@@ -5,7 +5,7 @@ App is a Tauri 2 desktop application. Rust owns the native windowing, persistenc
 ## Startup and window layout
 
 1. `src-tauri/src/main.rs` calls the library entry point in `src-tauri/src/lib.rs`.
-2. Startup resolves app-specific directories, opens settings and the SQLite history database, and creates shared application state.
+2. Startup resolves app-specific directories, opens settings, restores the tab session, and creates shared application state. SQLite opens and runs its migrations on first use.
 3. `src-tauri/src/window/layout.rs` builds the main native window and its launcher (`ui`) and YouTube (`yt`) WebViews. It also creates separate hidden windows/webviews for the menu, sign-in flow, and picture-in-picture player.
 4. The launcher loads `index.html`; the other top-level UI surfaces have their own HTML entry points. The YouTube WebView loads YouTube and receives the app's initialization scripts and theme integration.
 5. The configured theme is applied, extensions are reconciled with the live YouTube WebView, and a background watcher checks a user-selected extension folder for changes.

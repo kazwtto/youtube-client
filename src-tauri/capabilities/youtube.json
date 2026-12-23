@@ -22,6 +22,7 @@
     "allow-youtube-voice-state",
     "allow-youtube-context-menu",
     "allow-tab-sidebar-peek",
+    "allow-tab-transition-ready",
     "allow-tab-dock-peek",
     "allow-tab-open-action-menu",
     "allow-set-native-pip-active",

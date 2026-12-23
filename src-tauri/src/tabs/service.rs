@@ -11,6 +11,12 @@ struct DebouncedWriter {
     pending: Arc<(Mutex<Option<String>>, Condvar)>,
 }
 
+fn new_history_profile(id: &str) -> String {
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    format!("history-{id}-{}-{time}", std::process::id())
+}
+
 impl DebouncedWriter {
     fn new(path: PathBuf) -> Self {
         let pending: Arc<(Mutex<Option<String>>, Condvar)> =
@@ -98,6 +104,13 @@ impl TabManager {
         }
 
         for tab in &mut session.tabs {
+            if tab.history_profile_id.is_none() {
+                tab.history_profile_id = Some(if tab.isolated {
+                    tab.id.clone()
+                } else {
+                    new_history_profile(&tab.id)
+                });
+            }
             tab.sleeping = tab.id != session.active_tab_id;
             tab.is_playing = false;
             tab.needs_reload = false;
@@ -155,9 +168,9 @@ impl TabManager {
         self.session.tabs.iter_mut().find(|t| t.id == id)
     }
 
-    pub fn active_history_scope(&self) -> &str {
+    pub fn active_history_scope(&self, independent: bool) -> &str {
         self.active_tab()
-            .map(TabState::history_scope)
+            .map(|tab| tab.history_scope(independent))
             .unwrap_or(super::model::DEFAULT_HISTORY_SCOPE)
     }
 
@@ -210,6 +223,7 @@ impl TabManager {
             id: id.clone(),
             webview_label: format!("yt-tab-{seq}"),
             isolated,
+            history_profile_id: Some(new_history_profile(&id)),
             title: "YouTube".to_string(),
             url: url.unwrap_or_else(|| DEFAULT_YOUTUBE_URL.to_string()),
             thumbnail_url: None,

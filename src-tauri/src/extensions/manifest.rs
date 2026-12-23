@@ -18,6 +18,19 @@ pub struct ChromiumManifest {
     pub description: Option<String>,
     #[serde(default)]
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub options_page: Option<String>,
+    #[serde(default)]
+    pub options_ui: Option<OptionsUi>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct OptionsUi { pub page: String }
+
+impl ChromiumManifest {
+    pub fn options_page(&self) -> Option<&str> {
+        self.options_ui.as_ref().map(|ui| ui.page.as_str()).or(self.options_page.as_deref())
+    }
 }
 
 /// App-specific manifest (`ytapp.json`).

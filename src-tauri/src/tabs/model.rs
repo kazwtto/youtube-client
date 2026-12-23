@@ -11,6 +11,7 @@ pub struct TabState {
     pub id: String,
     pub webview_label: String,
     pub isolated: bool,
+    pub history_profile_id: Option<String>,
     pub title: String,
     pub url: String,
     pub thumbnail_url: Option<String>,
@@ -28,9 +29,9 @@ pub struct TabState {
 }
 
 impl TabState {
-    pub fn history_scope(&self) -> &str {
-        if self.isolated {
-            &self.id
+    pub fn history_scope(&self, independent: bool) -> &str {
+        if self.isolated || independent {
+            self.history_profile_id.as_deref().unwrap_or(&self.id)
         } else {
             DEFAULT_HISTORY_SCOPE
         }
@@ -43,6 +44,7 @@ impl Default for TabState {
             id: "tab-1".to_string(),
             webview_label: "yt-tab-1".to_string(),
             isolated: false,
+            history_profile_id: None,
             title: "YouTube".to_string(),
             url: DEFAULT_YOUTUBE_URL.to_string(),
             thumbnail_url: None,
@@ -80,6 +82,7 @@ impl Default for TabSessionSnapshot {
 #[derive(Debug, Default)]
 pub struct TabMediaState {
     pub tracker: WatchTracker,
+    pub history_profile_id: Option<String>,
     pub last_player: Option<PlayerSnapshot>,
     pub last_updated_ms: i64,
 }

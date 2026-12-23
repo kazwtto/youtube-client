@@ -336,13 +336,14 @@ function HistoryPage(props: { host: HTMLElement }) {
 
   const remove = (id: string): void => {
     setOpenMenu(null);
+    const scope = profileId();
     const entry = entries.find((item) => item.id === id);
     openConfirm(
       t("history.confirmRemove", { title: entry?.title ?? id }),
       t("history.removeFromHistory"),
       async () => {
         try {
-          await api.historyDelete(id, profileId());
+          await api.historyDelete(id, scope);
           setStatus(t("history.removed"));
           await load();
         } catch (error) {
@@ -354,12 +355,13 @@ function HistoryPage(props: { host: HTMLElement }) {
 
   const clear = (): void => {
     setOpenMenu(null);
+    const scope = profileId();
     openConfirm(
-      t("history.confirmClear"),
+      t(scope === "all" ? "history.confirmClear" : "history.confirmClearSelected"),
       t("history.clear"),
       async () => {
         try {
-          await api.historyClear(profileId());
+          await api.historyClear(scope);
           setStatus(t("history.cleared"));
           await load();
         } catch (error) {
@@ -381,31 +383,26 @@ function HistoryPage(props: { host: HTMLElement }) {
       trigger?.focus();
     };
     const syncSessionAndLoad = async (): Promise<void> => {
-      const search = query().trim();
-      const [snapResult, listResult] = await Promise.allSettled([
+      const currentRequest = ++request;
+      const [snapResult, settingsResult] = await Promise.allSettled([
         api.tabsSnapshot(),
-        api.historyList({ search, limit: HISTORY_PAGE_SIZE, offset: 0 }),
+        api.settingsGet(),
       ]);
+      if (request !== currentRequest) return;
 
       let nextProfile = "default";
       if (snapResult.status === "fulfilled") {
         const snap = snapResult.value;
-        setIsolatedTabs(snap.tabs.filter((item) => item.isolated));
+        const independent = settingsResult.status === "fulfilled" && settingsResult.value.tabs.independentHistory;
+        setIsolatedTabs(snap.tabs.filter((tab) => tab.isolated || independent));
         const activeTab = snap.tabs.find((item) => item.id === snap.activeTabId);
-        nextProfile = activeTab?.isolated ? activeTab.id : "default";
+        nextProfile = activeTab && (activeTab.isolated || independent)
+          ? activeTab.historyProfileId ?? activeTab.id : "default";
       }
-      setProfileId(nextProfile);
-
-      if (listResult.status === "fulfilled") {
-        const currentRequest = ++request;
-        const next = listResult.value;
-        if (currentRequest === request) {
-          setEntries(reconcile(next, { key: "id" }));
-          loadedCount = next.length;
-          setHasMore(next.length === HISTORY_PAGE_SIZE);
-          setLoadingMore(false);
-        }
-        return;
+      if (nextProfile !== profileId()) {
+        setEntries(reconcile([], { key: "id" }));
+        setOpenMenu(null);
+        setProfileId(nextProfile);
       }
 
       await load();
@@ -466,7 +463,6 @@ function HistoryPage(props: { host: HTMLElement }) {
           </For>
         </div>
 
-        <Show when={isolatedTabs().length > 0 || profileId() !== "default"}>
           <div class="history-profile-select">
             <Select
               name="historyProfile"
@@ -475,20 +471,22 @@ function HistoryPage(props: { host: HTMLElement }) {
               options={() => [
                 { value: "default", label: t("history.mainSession") },
                 ...isolatedTabs().map((tab) => ({
-                  value: tab.id,
+                  value: tab.historyProfileId ?? tab.id,
                   label: tab.accountName
                     ? `${tab.title} (${tab.accountName})`
-                    : t("history.isolatedTab", { title: tab.title }),
+                    : tab.isolated ? t("history.isolatedTab", { title: tab.title }) : tab.title,
                 })),
                 { value: "all", label: t("history.allProfiles") },
               ]}
               onChange={(next) => {
+                if (next === profileId()) return;
+                setEntries(reconcile([], { key: "id" }));
+                setOpenMenu(null);
                 setProfileId(next);
                 void load();
               }}
             />
           </div>
-        </Show>
 
         <span class="history-count">{filtered().length ? t("history.count", { count: filtered().length }) : ""}</span>
         <div class="history-view-toggle" role="group" aria-label={t("history.viewMode")}>

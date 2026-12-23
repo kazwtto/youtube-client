@@ -6,12 +6,10 @@ import { initTheme } from "../theme/provider";
 import { createShell } from "./shell";
 
 export async function bootstrap(): Promise<void> {
-  await initI18n().catch(() => undefined);
+  await Promise.allSettled([initI18n(), initTheme()]);
 
   const root = document.querySelector<HTMLElement>("#app");
   if (!root) throw new Error(t("bootstrap.missingRoot"));
-
-  await initTheme().catch(() => undefined);
 
   if (new URLSearchParams(window.location.search).get("dock") === "1") {
     document.documentElement.dataset.dock = "true";

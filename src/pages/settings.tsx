@@ -100,6 +100,7 @@ function SettingsPage(props: SettingsPageProps) {
         layout: (value("tabLayout") || base.tabs.layout) as AppSettings["tabs"]["layout"],
         autoSleepMinutes: Math.max(0, Number(value("tabAutoSleep")) || 0),
         defaultIsolated: checked("tabDefaultIsolated"),
+        independentHistory: checked("tabIndependentHistory"),
       },
       updates: {
         ...base.updates,
@@ -441,6 +442,12 @@ function SettingsPage(props: SettingsPageProps) {
                 checked={current().tabs.defaultIsolated}
                 label={t("tabs.defaultIsolated")}
                 hint={t("tabs.defaultIsolatedHint")}
+              />
+              <SwitchSetting
+                name="tabIndependentHistory"
+                checked={current().tabs.independentHistory}
+                label={t("tabs.independentHistory")}
+                hint={t("tabs.independentHistoryHint")}
               />
               <SettingRow label={t("tabs.autoSleep")} hint={t("tabs.autoSleepHint")} control={
                 <Select name="tabAutoSleep" label={() => t("tabs.autoSleep")} value={() => String(current().tabs.autoSleepMinutes)} options={() => [

@@ -48,6 +48,7 @@ pub struct AppState {
     pub microphone_permission_until_ms: AtomicU64,
     /// Monotonic token used to cancel an in-flight native tab slide animation.
     pub tab_transition_gen: AtomicU64,
+    pub tab_transition: Mutex<Option<crate::commands::tabs::NativeTabTransition>>,
     /// Whether YouTube currently has a native video in Picture-in-Picture.
     pub native_pip_active: AtomicBool,
 }
@@ -68,8 +69,7 @@ impl AppState {
         };
         let extensions = ExtensionService::new(paths.extensions_dir.clone());
         let rpc = RpcService::new(Some(app.clone()));
-        let history =
-            tauri::async_runtime::block_on(HistoryRepository::connect(&paths.database_file))?;
+        let history = HistoryRepository::new(&paths.database_file);
         let tabs = TabManager::load(paths.tabs_file.clone(), initial_url)?;
         let initial_target_label = tabs.active_tab().map(|t| t.webview_label.clone());
         let initial_auth_dir = paths.tab_webview_dir("tab-1", false);
@@ -101,6 +101,7 @@ impl AppState {
             launcher_route_active: AtomicBool::new(false),
             microphone_permission_until_ms: AtomicU64::new(0),
             tab_transition_gen: AtomicU64::new(0),
+            tab_transition: Mutex::new(None),
             native_pip_active: AtomicBool::new(false),
         })
     }

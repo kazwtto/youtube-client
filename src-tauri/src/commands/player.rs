@@ -22,11 +22,13 @@ pub fn player_snapshot(
         crate::window::audio::refresh_session_icon();
     }
 
+    let independent = state.settings.read().ok()
+        .is_some_and(|store| store.snapshot().tabs.independent_history);
     let (tab_id, profile_id, is_active_tab) = if let Ok(mut manager) = state.tabs.lock() {
         let active_id = manager.active_tab_id().to_string();
         if let Some(tab) = manager.tab_by_label_mut(webview.label()) {
             let tid = tab.id.clone();
-            let pid = tab.history_scope().to_string();
+            let pid = tab.history_scope(independent).to_string();
             let state_changed = tab.is_playing != snapshot.is_playing
                 || snapshot.title.as_deref().is_some_and(|t| !t.is_empty() && t != tab.title);
             tab.is_playing = snapshot.is_playing;
@@ -41,10 +43,12 @@ pub fn player_snapshot(
                 let _ = window.app_handle().emit("tabs://updated", manager.snapshot());
             }
             (tid, pid, active)
+        } else if webview.label().starts_with("yt-tab-") {
+            return Ok(RpcStatus::disabled());
         } else {
             (
                 active_id.clone(),
-                manager.active_history_scope().to_string(),
+                manager.active_history_scope(independent).to_string(),
                 true,
             )
         }
@@ -186,7 +190,12 @@ fn record_history(
         .media_by_tab
         .lock()
         .map_err(|_| AppError::State("watch tracker unavailable".into()))?;
-    let tracker = &mut media.entry(tab_id.to_string()).or_default().tracker;
+    let entry = media.entry(tab_id.to_string()).or_default();
+    if entry.history_profile_id.as_deref() != Some(profile_id) {
+        entry.tracker.reset();
+        entry.history_profile_id = Some(profile_id.to_owned());
+    }
+    let tracker = &mut entry.tracker;
 
     if !settings.history.enabled {
         tracker.reset();

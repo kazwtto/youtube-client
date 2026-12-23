@@ -34,6 +34,9 @@ function ExtensionCard(props: {
           <span class="ext-badge">v{props.extension.version}</span>
         </div>
         <p class="extension-row__desc">{props.extension.description ?? t("extensions.noDescription")}</p>
+        <Show when={props.extension.hasOptionsPage}>
+          <button type="button" class="yt-button yt-button--secondary" disabled={!enabled()} onClick={() => void api.extensionsOpenOptions(props.extension.id)}>{t("extensions.configure", { name: props.extension.name })}</button>
+        </Show>
         <div class="extension-row__permissions">
           <Show when={props.extension.permissions.length > 0} fallback={<span class="extension-row__none">{t("extensions.noPermissions")}</span>}>
             <For each={props.extension.permissions}>{(permission) => <span class="ext-chip">{permission}</span>}</For>

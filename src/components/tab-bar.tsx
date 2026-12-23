@@ -244,6 +244,7 @@ export function TabBarView(props: { shell: HTMLElement }) {
   const [actionHighlight, setActionHighlight] = createSignal(0);
   const [contextTab, setContextTab] = createSignal<{ tab: TabState; x: number; y: number } | null>(null);
   const [draggingId, setDraggingId] = createSignal<string | null>(null);
+  const [closingTabIds, setClosingTabIds] = createSignal<string[]>([]);
 
   let barEl!: HTMLElement;
   let listEl!: HTMLDivElement;
@@ -540,7 +541,26 @@ export function TabBarView(props: { shell: HTMLElement }) {
 
   const closeTab = (tabId: string, event?: MouseEvent): void => {
     event?.stopPropagation();
-    void api.tabClose(tabId).then(applySession).catch(() => undefined);
+    if (closingTabIds().includes(tabId)) return;
+    setClosingTabIds((ids) => [...ids, tabId]);
+    const reduced = document.documentElement.dataset.motion === "off" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.setTimeout(() => {
+      void api.tabClose(tabId).then(applySession).catch(() => undefined).finally(() => {
+        setClosingTabIds((ids) => ids.filter((id) => id !== tabId));
+      });
+    }, reduced ? 0 : 130);
+  };
+
+  const closeOtherTabs = (tabId: string): void => {
+    const closing = session.tabs.filter((tab) => tab.id !== tabId && !tab.pinned).map((tab) => tab.id);
+    if (closing.length === 0) return;
+    setClosingTabIds((ids) => [...new Set([...ids, ...closing])]);
+    const reduced = document.documentElement.dataset.motion === "off" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.setTimeout(() => {
+      void api.tabCloseOthers(tabId).then(applySession).catch(() => undefined).finally(() => {
+        setClosingTabIds((ids) => ids.filter((id) => !closing.includes(id)));
+      });
+    }, reduced ? 0 : 130);
   };
 
   const toggleMute = (tab: TabState, event: MouseEvent): void => {
@@ -572,7 +592,7 @@ export function TabBarView(props: { shell: HTMLElement }) {
       layout: layout(),
       create: (isolated) => createNewTab(isolated),
       reopenClosed: () => void api.tabReopenClosed().then(applySession).catch(() => undefined),
-      close: (tabId) => void api.tabClose(tabId).then(applySession).catch(() => undefined),
+      close: (tabId) => closeTab(tabId),
       activate: (tabId) => activateTab(tabId),
       openActionMenu: () => {
         if (actionMenuOpen()) closeActionMenu();
@@ -840,8 +860,10 @@ export function TabBarView(props: { shell: HTMLElement }) {
                 return (
                   <div
                     class="tab-item"
+                    data-tab-id={tab.id}
                     classList={{
                       "is-active": isActive(),
+                      "is-closing": closingTabIds().includes(tab.id),
                       "is-isolated": tab.isolated,
                       "is-pinned": tab.pinned,
                       "is-sleeping": tab.sleeping,
@@ -1342,7 +1364,7 @@ export function TabBarView(props: { shell: HTMLElement }) {
                     onClick={() => {
                       const target = tab();
                       setContextTab(null);
-                      void api.tabCloseOthers(target.id).then(applySession).catch(() => undefined);
+                      closeOtherTabs(target.id);
                     }}
                   >
                     <Icon name="close" size={16} />
@@ -1379,6 +1401,7 @@ function TabDockView() {
     activeTabId: "tab-1",
   });
   const [draggingId, setDraggingId] = createSignal<string | null>(null);
+  const [closingTabIds, setClosingTabIds] = createSignal<string[]>([]);
   const [peeking, setPeeking] = createSignal(false);
   let dockEl!: HTMLDivElement;
   let listEl!: HTMLDivElement;
@@ -1403,6 +1426,17 @@ function TabDockView() {
       setPeeking(false);
       void api.tabDockPeek(false).catch(() => undefined);
     }, 320);
+  };
+
+  const closeDockTab = (tabId: string): void => {
+    if (closingTabIds().includes(tabId)) return;
+    setClosingTabIds((ids) => [...ids, tabId]);
+    const reduced = document.documentElement.dataset.motion === "off" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.setTimeout(() => {
+      void api.tabClose(tabId).then(applySession).catch(() => undefined).finally(() => {
+        setClosingTabIds((ids) => ids.filter((id) => id !== tabId));
+      });
+    }, reduced ? 0 : 130);
   };
 
   let lastSentDockWidth = 0;
@@ -1456,7 +1490,9 @@ function TabDockView() {
       layout: "floating",
       create: (isolated) => void api.tabCreate({ isolated, activate: true }).then(applySession).catch(() => undefined),
       reopenClosed: () => void api.tabReopenClosed().then(applySession).catch(() => undefined),
-      close: (tabId) => void api.tabClose(tabId).then(applySession).catch(() => undefined),
+      close: (tabId) => {
+        closeDockTab(tabId);
+      },
       activate: (tabId) => void api.tabActivate(tabId).then(applySession).catch(() => undefined),
       openActionMenu: () => void api.tabOpenActionMenu().catch(() => undefined),
     });
@@ -1537,8 +1573,10 @@ function TabDockView() {
               return (
                 <div
                   class="tab-item"
+                  data-tab-id={tab.id}
                   classList={{
                     "is-active": isActive(),
+                    "is-closing": closingTabIds().includes(tab.id),
                     "is-isolated": tab.isolated,
                     "is-pinned": tab.pinned,
                     "is-sleeping": tab.sleeping,
@@ -1560,7 +1598,7 @@ function TabDockView() {
                   onMouseDown={(event) => {
                     if (event.button === 1 && !tab.pinned && canCloseAny()) {
                       event.preventDefault();
-                      void api.tabClose(tab.id).then(applySession).catch(() => undefined);
+                      closeDockTab(tab.id);
                     }
                   }}
                   onClick={() => {
@@ -1629,7 +1667,7 @@ function TabDockView() {
                       aria-label={t("tabs.closeTab")}
                       onClick={(event) => {
                         event.stopPropagation();
-                        void api.tabClose(tab.id).then(applySession).catch(() => undefined);
+                        closeDockTab(tab.id);
                       }}
                     >
                       <Icon name="close" size={12} />

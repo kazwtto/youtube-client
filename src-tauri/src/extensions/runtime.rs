@@ -30,6 +30,45 @@ use crate::window::layout::active_youtube_webview;
 
 type Outcome = Result<bool, String>;
 
+/// Finds the WebView2-assigned extension ID for an installed extension name.
+pub fn extension_id(webview: &tauri::Webview, wanted_name: &str) -> AppResult<String> {
+    let wanted_name = wanted_name.to_owned();
+    let (sender, receiver) = mpsc::channel::<Result<String, String>>();
+    webview.with_webview(move |platform| {
+        let result = (|| -> Result<(), String> {
+            let core = unsafe { platform.controller().CoreWebView2() }.map_err(|e| e.to_string())?;
+            let profile = unsafe { core.cast::<ICoreWebView2_13>().map_err(|e| e.to_string())?.Profile().map_err(|e| e.to_string())?.cast::<ICoreWebView2Profile7>().map_err(|e| e.to_string())? };
+            let callback_sender = sender.clone();
+            let handler = ProfileGetBrowserExtensionsCompletedHandler::create(Box::new(move |result, list| {
+                let found = result.map_err(|e| e.to_string()).and_then(|_| list.ok_or_else(|| "extension list unavailable".to_string())).and_then(|list| {
+                    let mut count = 0u32; unsafe { list.Count(&mut count) }.map_err(|e| e.to_string())?;
+                    let mut ids = Vec::new();
+                    for index in 0..count {
+                        let extension = unsafe { list.GetValueAtIndex(index) }.map_err(|e| e.to_string())?;
+                        let mut name = PWSTR::null(); unsafe { extension.Name(&mut name) }.map_err(|e| e.to_string())?;
+                        if CoTaskMemPWSTR::from(name).to_string() == wanted_name {
+                            let mut enabled = windows_core::BOOL::default();
+                            unsafe { extension.IsEnabled(&mut enabled) }.map_err(|e| e.to_string())?;
+                            if !enabled.as_bool() { continue; }
+                            let mut id = PWSTR::null(); unsafe { extension.Id(&mut id) }.map_err(|e| e.to_string())?;
+                            ids.push(CoTaskMemPWSTR::from(id).to_string());
+                        }
+                    }
+                    match ids.len() {
+                        1 => Ok(ids.remove(0)),
+                        0 => Err("extension is not installed in the YouTube profile".to_string()),
+                        _ => Err("multiple installed extensions share this name".to_string()),
+                    }
+                });
+                let _ = callback_sender.send(found); Ok(())
+            }));
+            unsafe { profile.GetBrowserExtensions(&handler) }.map_err(|e| e.to_string())
+        })();
+        if let Err(error) = result { let _ = sender.send(Err(error)); }
+    }).map_err(AppError::from)?;
+    receiver.recv_timeout(Duration::from_secs(10)).map_err(|_| AppError::Other("timed out reading extension ID".into()))?.map_err(AppError::Other)
+}
+
 /// Reconciles the WebView2 profile with the set of enabled extensions.
 ///
 /// Enabled extensions missing from the profile are added, and extensions owned

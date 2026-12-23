@@ -62,10 +62,18 @@
 
   let surfacePaintReported = false;
   let surfacePaintScheduled = false;
+  let surfaceObserver = null;
 
   function isYoutubeHost() {
     const host = window.location.hostname;
     return host === "youtube.com" || host.endsWith(".youtube.com");
+  }
+
+  function hasUsableSurface() {
+    const surface = document.querySelector("ytd-page-manager, ytm-app, ytmusic-app, [role='main'], main");
+    if (!surface || !surface.firstElementChild) return false;
+    const bounds = surface.getBoundingClientRect();
+    return bounds.width > 0 && bounds.height > 0;
   }
 
   function scheduleSurfacePaintReport() {
@@ -79,6 +87,7 @@
       window.requestAnimationFrame(() => {
         surfacePaintScheduled = false;
         if (surfacePaintReported || !isYoutubeHost()) return;
+        if (document.visibilityState !== "visible" || !hasUsableSurface()) return;
         if (!canInvoke()) {
           window.setTimeout(scheduleSurfacePaintReport, 100);
           return;
@@ -101,10 +110,24 @@
   }
 
   window.__ytdesktopReportSurfacePainted = scheduleSurfacePaintReport;
+  const startSurfaceObserver = () => {
+    if (!document.documentElement || surfaceObserver) return;
+    surfaceObserver = new MutationObserver(() => {
+      if (hasUsableSurface()) scheduleSurfacePaintReport();
+    });
+    surfaceObserver.observe(document.documentElement, { childList: true, subtree: true });
+    scheduleSurfacePaintReport();
+  };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", startSurfaceObserver, { once: true });
+  } else {
+    startSurfaceObserver();
+  }
   document.addEventListener("visibilitychange", () => {
     if (!surfacePaintReported && document.visibilityState === "visible") {
       surfacePaintScheduled = false;
       scheduleSurfacePaintReport();
+      window.__ytdesktopReportSurfacePainted();
     }
   });
 

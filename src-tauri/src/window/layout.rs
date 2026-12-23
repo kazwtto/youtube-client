@@ -71,14 +71,19 @@ pub fn setup(
     super::webview_popups::watch(&window, &ui);
 
     let theme = current_theme(&window);
-    if let Some(active_tab) = window
+    let initial_youtube_result = if let Some(active_tab) = window
         .app_handle()
         .try_state::<AppState>()
         .and_then(|state| state.tabs.lock().ok().and_then(|m| m.active_tab().cloned()))
     {
-        create_tab_webview(&window, &active_tab, theme.as_ref())?;
+        create_tab_webview(&window, &active_tab, theme.as_ref())
     } else {
-        add_youtube(&window, webview_data_dir, theme.as_ref())?;
+        add_youtube(&window, webview_data_dir, theme.as_ref())
+    };
+    if let Err(error) = initial_youtube_result {
+        eprintln!("Initial YouTube webview creation failed: {error}");
+        // Keep the native window and opaque launcher cover alive. The retry
+        // action can recreate the webview after WebView2 is ready.
     }
 
     let _ = sync_tab_dock_webview(&window, webview_data_dir);
@@ -268,11 +273,18 @@ pub async fn reload_youtube(
         .ok_or_else(|| AppError::State("active tab unavailable".into()))?;
 
     if let Some(state) = window.app_handle().try_state::<AppState>() {
+        state.youtube_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+        state.youtube_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut target) = state.loading_target_label.lock() {
+            *target = Some(active_tab.webview_label.clone());
+        }
+        let _ = window.app_handle().emit(crate::core::events::YOUTUBE_LOADING, true);
         if let Ok(mut painted) = state.painted_webviews.lock() {
             painted.clear();
         }
     }
     if let Some(existing) = window.get_webview(&active_tab.webview_label) {
+        let _ = layout_webviews(window);
         let _ = existing.close();
     }
 
@@ -665,7 +677,7 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
         ui.set_size(LogicalSize::new(width.max(0.0), height.max(0.0)))?;
     }
 
-    let active_label = active_youtube_label(window.app_handle());
+        let active_label = active_youtube_label(window.app_handle());
     if let Some(youtube) = window.get_webview(&active_label) {
         youtube.set_position(yt_pos)?;
         youtube.set_size(yt_size)?;
@@ -717,7 +729,11 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
                 (elev, ui_el, yt_load)
             })
             .unwrap_or((false, false, false));
-        let active_label = active_youtube_label(window.app_handle());
+        let active_label = window
+            .app_handle()
+            .try_state::<AppState>()
+            .and_then(|state| crate::commands::tabs::transitioning_youtube_label(&state))
+            .unwrap_or_else(|| active_youtube_label(window.app_handle()));
         if !elevated {
             let _ = bring_webview_to_front(window, &active_label);
         }
@@ -728,6 +744,16 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
     }
 
     Ok(())
+}
+
+pub(crate) fn begin_youtube_surface_load(window: &Window, state: &AppState, label: &str) {
+    state.youtube_ready.store(false, std::sync::atomic::Ordering::SeqCst);
+    state.youtube_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+    if let Ok(mut target) = state.loading_target_label.lock() {
+        *target = Some(label.to_owned());
+    }
+    let _ = layout_webviews(window);
+    let _ = window.app_handle().emit(crate::core::events::YOUTUBE_LOADING, true);
 }
 
 pub fn layout_active_youtube_only(window: &Window) -> AppResult<()> {

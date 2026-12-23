@@ -1,0 +1,6 @@
+.extension-quick-menu__row { display: flex; align-items: stretch; }
+.extension-quick-menu__row > .yt-menu__item { min-width: 0; }
+.extension-quick-menu__name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.extension-quick-menu__row > .extension-quick-menu__options { flex: 0 0 40px; justify-content: center; padding: 0; }
+#extension-quick-menu .yt-menu__item:disabled { cursor: default; background: transparent; opacity: .55; }
+.extension-quick-menu__status { margin: 0; padding: 8px 16px; color: var(--color-fg-muted); font-size: 13px; overflow-wrap: anywhere; }

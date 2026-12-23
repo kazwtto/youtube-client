@@ -9,6 +9,7 @@ These are the defaults from the Rust settings model. A first launch starts with 
 | Theme | Fluent; follow system light/dark mode; solid backdrop; accent `#ff0033`; radius 8 px; motion enabled; scrollbars visible |
 | Discord Rich Presence | Disabled; video/channel buttons and timestamps enabled; clear presence while paused |
 | Playback history | Enabled; record after 5 seconds watched; keep thumbnails |
+| Separate history for each tab | Disabled. Isolated tabs keep separate history regardless of this setting. |
 | Extensions | Enabled unless individually disabled; no custom scan folder |
 | Language | English (`en`) |
 | Hardware acceleration | Enabled |

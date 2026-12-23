@@ -308,7 +308,14 @@ pub fn pip_drag_end(app: tauri::AppHandle) -> AppResult<()> {
 
 /// Runs a navigation action in the YouTube webview.
 #[tauri::command]
-pub fn yt_navigate(window: Window, state: State<'_, AppState>, action: String) -> AppResult<()> {
+pub async fn yt_navigate(window: Window, state: State<'_, AppState>, action: String) -> AppResult<()> {
+    if action == "reload" && active_youtube_webview(&window).is_none() {
+        return crate::window::layout::reload_youtube(
+            &window,
+            &state.paths.webview_data_dir,
+            state.youtube_visible.load(Ordering::SeqCst),
+        ).await;
+    }
     let webview = active_youtube_webview(&window)
         .ok_or_else(|| AppError::NotFound("YouTube webview".into()))?;
 
@@ -491,7 +498,7 @@ pub fn youtube_loading_state(state: State<'_, AppState>) -> bool {
 
 /// Ends the loading cover after a visible YouTube webview has rendered a frame.
 #[tauri::command]
-pub fn youtube_surface_painted(
+pub async fn youtube_surface_painted(
     webview: tauri::Webview,
     window: Window,
     state: State<'_, AppState>,
@@ -511,6 +518,8 @@ pub fn youtube_surface_painted(
     if let Ok(mut painted) = state.painted_webviews.lock() {
         painted.insert(webview.label().to_string());
     }
+
+    crate::commands::tabs::prepare_loaded_tab_entry(&window, &state, &webview).await;
 
     webview.show()?;
     state.youtube_ready.store(true, Ordering::SeqCst);

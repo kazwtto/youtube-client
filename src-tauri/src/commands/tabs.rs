@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tauri::{Emitter, Manager, State, Window};
+use tokio::sync::oneshot;
 
 use crate::commands::window::YoutubeNavState;
 use crate::core::error::{AppError, AppResult};
@@ -11,9 +12,234 @@ use crate::tabs::{CloseTabOutcome, TabSessionSnapshot, TabState};
 use crate::theme::model::ThemeSettings;
 use crate::theme::service::ThemeService;
 use crate::window::layout::{
-    bring_webview_to_front, create_tab_webview, layout_active_youtube_only, layout_webviews,
+    active_youtube_label, create_tab_webview, layout_active_youtube_only, layout_webviews,
     set_webview_muted, sync_youtube_webview_bounds,
 };
+
+pub(crate) struct NativeTabTransition {
+    generation: u64,
+    outgoing: Option<String>,
+    incoming: String,
+    out_finished: Option<oneshot::Sender<bool>>,
+    in_prepared: Option<oneshot::Sender<bool>>,
+}
+
+pub(crate) fn transitioning_youtube_label(state: &AppState) -> Option<String> {
+    state.tab_transition.lock().ok()?.as_ref()?.outgoing.clone()
+}
+
+#[tauri::command]
+pub fn tab_transition_ready(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    generation: u64,
+    ready: bool,
+) {
+    let Ok(mut pending) = state.tab_transition.lock() else {
+        return;
+    };
+    let Some(change) = pending
+        .as_mut()
+        .filter(|change| change.generation == generation)
+    else {
+        return;
+    };
+    let sender = if webview.label() == change.incoming {
+        change.in_prepared.take()
+    } else if change.outgoing.as_deref() == Some(webview.label()) {
+        change.out_finished.take()
+    } else {
+        None
+    };
+    if let Some(sender) = sender {
+        let _ = sender.send(ready);
+    }
+}
+
+fn dispatch_tab_motion(
+    webview: &tauri::Webview,
+    generation: u64,
+    phase: &str,
+    direction: i32,
+    vertical: bool,
+    background: &str,
+) -> tauri::Result<()> {
+    let script = include_str!("../../../injected/tab-transition.js");
+    let color = serde_json::Value::String(background.to_owned());
+    webview.eval(format!(
+        "({script})({generation},'{phase}',{direction},{vertical},{color});"
+    ))
+}
+
+pub(crate) fn finish_tab_motion(webview: &tauri::Webview, generation: u64, play: bool) {
+    let method = if play { "play" } else { "cleanup" };
+    let _ = webview.eval(format!(
+        "(function(){{const motion=window.__ytdesktopTabMotion;if(motion?.generation==={generation})motion.{method}();}})();"
+    ));
+}
+
+fn stop_tab_motion(window: &Window, change: NativeTabTransition) {
+    for label in change
+        .outgoing
+        .iter()
+        .chain(std::iter::once(&change.incoming))
+    {
+        if let Some(webview) = window.get_webview(label) {
+            finish_tab_motion(&webview, change.generation, false);
+        }
+    }
+}
+
+pub(crate) fn cancel_tab_motion(window: &Window, state: &AppState) {
+    let interrupted = state.tab_transition.lock().ok().and_then(|mut pending| {
+        state.tab_transition_gen.fetch_add(1, Ordering::SeqCst);
+        pending.take()
+    });
+    if let Some(change) = interrupted {
+        stop_tab_motion(window, change);
+    }
+}
+
+async fn prepare_tab_motion(
+    window: &Window,
+    state: &AppState,
+    generation: u64,
+    previous: &tauri::Webview,
+    next: &tauri::Webview,
+) -> bool {
+    let (out_finished, wait_for_exit) = oneshot::channel();
+    let (in_prepared, wait_for_entry) = oneshot::channel();
+    if let Ok(mut pending) = state.tab_transition.lock() {
+        if state.tab_transition_gen.load(Ordering::SeqCst) != generation {
+            return false;
+        }
+        *pending = Some(NativeTabTransition {
+            generation,
+            outgoing: Some(previous.label().to_owned()),
+            incoming: next.label().to_owned(),
+            out_finished: Some(out_finished),
+            in_prepared: Some(in_prepared),
+        });
+    } else {
+        return false;
+    }
+
+    let settings = state
+        .settings
+        .read()
+        .ok()
+        .map(|s| s.snapshot().tabs.layout)
+        .unwrap_or_default();
+    let vertical = matches!(
+        settings,
+        crate::settings::model::TabLayout::Sidebar
+            | crate::settings::model::TabLayout::SidebarHover
+            | crate::settings::model::TabLayout::Command
+    );
+    let direction = state
+        .tabs
+        .lock()
+        .ok()
+        .map(|manager| {
+            let snapshot = manager.snapshot();
+            let old = snapshot
+                .tabs
+                .iter()
+                .position(|tab| tab.webview_label == previous.label());
+            let new = snapshot
+                .tabs
+                .iter()
+                .position(|tab| tab.webview_label == next.label());
+            if matches!((old, new), (Some(old), Some(new)) if new < old) {
+                -1
+            } else {
+                1
+            }
+        })
+        .unwrap_or(1);
+    let background = tab_motion_background(window, state);
+
+    let _ = layout_webviews(window);
+    let prepared = dispatch_tab_motion(
+        next,
+        generation,
+        "prepare",
+        direction,
+        vertical,
+        &background,
+    );
+    if prepared.is_err() || next.show().is_err() {
+        return false;
+    }
+    // Finish the outgoing animation only once the destination has confirmed
+    // its initial frame. If it fails, the previous page stays visible.
+    let transition = async {
+        if !wait_for_entry.await.unwrap_or(false)
+            || state.tab_transition_gen.load(Ordering::SeqCst) != generation
+            || dispatch_tab_motion(
+                previous,
+                generation,
+                "exit",
+                direction,
+                vertical,
+                &background,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        wait_for_exit.await.unwrap_or(false)
+    };
+    tokio::time::timeout(Duration::from_millis(400), transition)
+        .await
+        .unwrap_or(false)
+}
+
+fn tab_motion_background(window: &Window, state: &AppState) -> String {
+    resolved_theme(window, state)
+        .and_then(|theme| theme.tokens.get("--color-bg-solid").cloned())
+        .unwrap_or_else(|| "#0f0f0f".to_string())
+}
+
+pub(crate) async fn prepare_loaded_tab_entry(
+    window: &Window,
+    state: &AppState,
+    webview: &tauri::Webview,
+) -> Option<u64> {
+    let (send, receive) = oneshot::channel();
+    let generation = {
+        let mut pending = state.tab_transition.lock().ok()?;
+        let change = pending.as_mut()?;
+        if change.incoming != webview.label()
+            || change.outgoing.is_some()
+            || change.in_prepared.is_some()
+        {
+            return None;
+        }
+        change.in_prepared = Some(send);
+        change.generation
+    };
+    let bg = tab_motion_background(window, state);
+    let queued = dispatch_tab_motion(webview, generation, "prepare", 1, true, &bg).is_ok();
+    let ready = queued
+        && matches!(
+            tokio::time::timeout(Duration::from_millis(220), receive).await,
+            Ok(Ok(true))
+        );
+    if let Ok(mut pending) = state.tab_transition.lock() {
+        if pending
+            .as_ref()
+            .is_some_and(|change| change.generation == generation)
+        {
+            *pending = None;
+        }
+    }
+    if ready && state.tab_transition_gen.load(Ordering::SeqCst) == generation {
+        return Some(generation);
+    }
+    finish_tab_motion(webview, generation, false);
+    None
+}
 
 fn resolved_theme(window: &Window, state: &AppState) -> Option<crate::theme::model::ResolvedTheme> {
     let system_dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
@@ -102,32 +328,14 @@ fn sync_active_visibility(window: &Window, state: &AppState, label: &str) {
     }
 }
 
-fn schedule_loading_safety_timeout(window: &Window, target_label: String) {
-    let app = window.app_handle().clone();
-    let main_window = window.clone();
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let Some(state) = app.try_state::<AppState>() else {
-            return;
-        };
-        let still_waiting = state
-            .loading_target_label
-            .lock()
-            .map(|mut guard| {
-                if guard.as_deref() == Some(target_label.as_str()) {
-                    *guard = None;
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(false);
-        if still_waiting && state.youtube_loading.swap(false, Ordering::SeqCst) {
-            state.youtube_ready.store(true, Ordering::SeqCst);
-            let _ = layout_webviews(&main_window);
-            let _ = app.emit(crate::core::events::YOUTUBE_LOADING, false);
-        }
-    });
+fn is_current_transition(
+    window: &Window,
+    state: &AppState,
+    generation: u64,
+    target: &TabState,
+) -> bool {
+    state.tab_transition_gen.load(Ordering::SeqCst) == generation
+        && active_youtube_label(window.app_handle()) == target.webview_label
 }
 
 async fn switch_active_surface(
@@ -136,6 +344,24 @@ async fn switch_active_surface(
     prev_label: Option<String>,
     target: &TabState,
 ) -> AppResult<()> {
+    let (generation, interrupted) = {
+        let mut pending = state
+            .tab_transition
+            .lock()
+            .map_err(|_| AppError::State("tab transition unavailable".into()))?;
+        if active_youtube_label(window.app_handle()) != target.webview_label {
+            return Ok(());
+        }
+        let generation = state.tab_transition_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        (generation, pending.take())
+    };
+    let prev_label = interrupted
+        .as_ref()
+        .and_then(|change| change.outgoing.clone())
+        .or(prev_label);
+    if let Some(change) = interrupted {
+        stop_tab_motion(window, change);
+    }
     let yt_visible = state.youtube_visible.load(Ordering::SeqCst);
     let already_ready = !target.needs_reload
         && window.get_webview(&target.webview_label).is_some()
@@ -149,187 +375,119 @@ async fn switch_active_surface(
     let _ = window.app_handle().emit("tabs://sidebar-peek", false);
 
     if already_ready {
-        if let Ok(mut guard) = state.loading_target_label.lock() {
-            *guard = None;
-        }
-        if state.youtube_loading.swap(false, Ordering::SeqCst) {
+        if let Some(next) = window.get_webview(&target.webview_label) {
+            let _ = sync_youtube_webview_bounds(window, &next);
+            let motion_enabled = yt_visible
+                && !state.youtube_loading.load(Ordering::SeqCst)
+                && !state.launcher_route_active.load(Ordering::SeqCst)
+                && !window.is_minimized().unwrap_or(false)
+                && state
+                    .settings
+                    .read()
+                    .map(|s| s.snapshot().theme.motion)
+                    .unwrap_or(true);
+            let previous = prev_label
+                .as_deref()
+                .filter(|label| *label != target.webview_label)
+                .and_then(|label| window.get_webview(label));
+            let animated = if let Some(previous) = previous.as_ref().filter(|_| motion_enabled) {
+                prepare_tab_motion(window, state, generation, previous, &next).await
+            } else {
+                false
+            };
+
+            if let Ok(mut pending) = state.tab_transition.lock() {
+                if pending
+                    .as_ref()
+                    .is_some_and(|change| change.generation == generation)
+                {
+                    *pending = None;
+                }
+            }
+            if !is_current_transition(window, state, generation, target) {
+                finish_tab_motion(&next, generation, false);
+                if let Some(previous) = previous {
+                    finish_tab_motion(&previous, generation, false);
+                }
+                return Ok(());
+            }
+
+            if motion_enabled && !animated {
+                finish_tab_motion(&next, generation, false);
+            }
+            sync_active_visibility(window, state, &target.webview_label);
+            if let Ok(mut loading_target) = state.loading_target_label.lock() {
+                *loading_target = None;
+            }
             state.youtube_ready.store(true, Ordering::SeqCst);
-            let _ = window
-                .app_handle()
-                .emit(crate::core::events::YOUTUBE_LOADING, false);
+            let was_loading = state.youtube_loading.swap(false, Ordering::SeqCst);
+            let _ = layout_webviews(window);
+            for background in window.webviews() {
+                let label = background.label();
+                if label != target.webview_label && (label == "yt" || label.starts_with("yt-tab-"))
+                {
+                    let _ = background.hide();
+                }
+            }
+            if let Some(previous) = previous.filter(|_| motion_enabled) {
+                finish_tab_motion(&previous, generation, false);
+            }
+            if animated {
+                finish_tab_motion(&next, generation, true);
+            }
+            if yt_visible
+                && !state.launcher_route_active.load(Ordering::SeqCst)
+                && !state.ui_elevated.load(Ordering::SeqCst)
+            {
+                let _ = next.set_focus();
+            }
+            if was_loading {
+                let _ = window
+                    .app_handle()
+                    .emit(crate::core::events::YOUTUBE_LOADING, false);
+            }
         }
-        if yt_visible {
-            let motion_enabled = state
+    } else {
+        if prev_label
+            .as_deref()
+            .is_some_and(|label| label != target.webview_label)
+            && yt_visible
+            && !window.is_minimized().unwrap_or(false)
+            && state
                 .settings
                 .read()
                 .map(|s| s.snapshot().theme.motion)
-                .unwrap_or(true);
-            let prev_lbl_opt = prev_label
-                .as_deref()
-                .filter(|l| *l != target.webview_label.as_str())
-                .map(ToOwned::to_owned);
-            let slide_dir: i32 = if let Some(ref prev_lbl) = prev_lbl_opt {
-                state
-                    .tabs
-                    .lock()
-                    .ok()
-                    .map(|m| {
-                        let tabs = m.snapshot().tabs;
-                        let prev_idx = tabs.iter().position(|t| &t.webview_label == prev_lbl);
-                        let next_idx = tabs
-                            .iter()
-                            .position(|t| t.webview_label == target.webview_label);
-                        match (prev_idx, next_idx) {
-                            (Some(p), Some(n)) if n < p => -1,
-                            _ => 1,
-                        }
-                    })
-                    .unwrap_or(1)
-            } else {
-                0
-            };
-
-            let transition_gen = state.tab_transition_gen.fetch_add(1, Ordering::SeqCst) + 1;
-            let tab_layout = state
-                .settings
-                .read()
-                .map(|s| s.snapshot().tabs.layout)
-                .unwrap_or(crate::settings::model::TabLayout::Command);
-            let is_vertical_tabs = matches!(
-                tab_layout,
-                crate::settings::model::TabLayout::Sidebar
-                    | crate::settings::model::TabLayout::SidebarHover
-                    | crate::settings::model::TabLayout::Command
-            );
-            let keep_dock_on_top = state
-                .settings
-                .read()
-                .map(|s| {
-                    let tabs = s.snapshot().tabs;
-                    tabs.enabled && tabs.layout == crate::settings::model::TabLayout::Floating
-                })
-                .unwrap_or(false)
-                && state.dock_peek.load(Ordering::SeqCst)
-                && !state.ui_elevated.load(Ordering::SeqCst)
-                && !state.youtube_loading.load(Ordering::SeqCst);
-
-            if let Some(next_wv) = window.get_webview(&target.webview_label) {
-                let _ = sync_youtube_webview_bounds(window, &next_wv);
-                let solid_bg = resolved_theme(window, state)
-                    .and_then(|t| t.tokens.get("--color-bg-solid").cloned())
-                    .unwrap_or_else(|| "#0f0f0f".to_string());
-
-                if motion_enabled && slide_dir != 0 {
-                    let offset = slide_dir * 26;
-                    let axis = if is_vertical_tabs { "Y" } else { "X" };
-                    let overflow_prop = if is_vertical_tabs { "overflowY" } else { "overflowX" };
-                    let prep_js = format!(
-                        "(function(){{var r=document.documentElement;var el=document.querySelector('ytd-app')||document.body;if(!r||!el)return;el.getAnimations().forEach(function(a){{a.cancel();}});r.dataset.ytdSwitching='1';r.style.backgroundColor='{solid_bg}';r.style.{overflow_prop}='hidden';el.style.transform='translate{axis}({offset}px)';}})();"
-                    );
-                    let _ = next_wv.eval(&prep_js);
-                    let _ = next_wv.show();
-                    if let Some(ref prev_lbl) = prev_lbl_opt {
-                        let _ = bring_webview_to_front(window, prev_lbl);
-                    }
-                    if keep_dock_on_top {
-                        let _ = bring_webview_to_front(window, crate::window::layout::TAB_DOCK_WEBVIEW_LABEL);
-                    }
-                    tokio::time::sleep(Duration::from_millis(42)).await;
-                    if state.tab_transition_gen.load(Ordering::SeqCst) != transition_gen {
-                        let _ = next_wv.eval(
-                            "(function(){var r=document.documentElement;var el=document.querySelector('ytd-app')||document.body;if(el){el.style.transform='';}if(r){delete r.dataset.ytdSwitching;r.style.backgroundColor='';r.style.overflowX='';r.style.overflowY='';}})();",
-                        );
-                        let active_now = crate::window::layout::active_youtube_label(window.app_handle());
-                        if active_now != target.webview_label {
-                            let _ = next_wv.hide();
-                        }
-                        if let Some(ref prev_lbl) = prev_lbl_opt {
-                            if active_now != *prev_lbl {
-                                if let Some(prev_wv) = window.get_webview(prev_lbl) {
-                                    let _ = prev_wv.hide();
-                                }
-                            }
-                        }
-                        return Ok(());
-                    }
-                    if crate::window::layout::active_youtube_label(window.app_handle()) != target.webview_label {
-                        let _ = next_wv.hide();
-                        return Ok(());
-                    }
-                    let _ = bring_webview_to_front(window, &target.webview_label);
-                    if keep_dock_on_top {
-                        let _ = bring_webview_to_front(window, crate::window::layout::TAB_DOCK_WEBVIEW_LABEL);
-                    }
-                    let _ = next_wv.set_focus();
-                    let play_js = format!(
-                        "(function(){{var r=document.documentElement;var el=document.querySelector('ytd-app')||document.body;if(!r||!el)return;var anim=el.animate([{{transform:'translate{axis}({offset}px)',filter:'brightness(0.84)'}},{{transform:'translate{axis}(0px)',filter:'brightness(1)'}}],{{duration:200,easing:'cubic-bezier(0.22,1,0.36,1)'}});el.style.transform='';anim.onfinish=anim.oncancel=function(){{delete r.dataset.ytdSwitching;r.style.backgroundColor='';r.style.overflowX='';r.style.overflowY='';}};}})();"
-                    );
-                    let _ = next_wv.eval(&play_js);
-                    if let Some(prev_lbl) = prev_lbl_opt {
-                        let win = window.clone();
-                        let app = window.app_handle().clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(40)).await;
-                            if crate::window::layout::active_youtube_label(&app) != prev_lbl {
-                                if let Some(prev_wv) = win.get_webview(&prev_lbl) {
-                                    let _ = prev_wv.hide();
-                                }
-                            }
-                        });
-                    }
-                } else {
-                    let _ = next_wv.show();
-                    let _ = bring_webview_to_front(window, &target.webview_label);
-                    if keep_dock_on_top {
-                        let _ = bring_webview_to_front(window, crate::window::layout::TAB_DOCK_WEBVIEW_LABEL);
-                    }
-                    let _ = next_wv.set_focus();
-                    if let Some(prev_lbl) = prev_lbl_opt {
-                        if let Some(prev_wv) = window.get_webview(&prev_lbl) {
-                            let _ = prev_wv.hide();
-                        }
-                    }
+                .unwrap_or(true)
+        {
+            if let Ok(mut pending) = state.tab_transition.lock() {
+                if state.tab_transition_gen.load(Ordering::SeqCst) == generation {
+                    *pending = Some(NativeTabTransition {
+                        generation,
+                        outgoing: None,
+                        incoming: target.webview_label.clone(),
+                        out_finished: None,
+                        in_prepared: None,
+                    });
                 }
             }
-            if keep_dock_on_top {
-                let _ = bring_webview_to_front(window, crate::window::layout::TAB_DOCK_WEBVIEW_LABEL);
-            }
-        } else {
-            if let Some(prev_lbl) = prev_label.as_deref() {
-                if prev_lbl != target.webview_label.as_str() {
-                    if let Some(prev_wv) = window.get_webview(prev_lbl) {
-                        let _ = prev_wv.hide();
-                    }
-                }
-            }
-            let _ = layout_webviews(window);
         }
-    } else {
-        if yt_visible {
-            if let Ok(mut guard) = state.loading_target_label.lock() {
-                *guard = Some(target.webview_label.clone());
-            }
-            state.youtube_ready.store(false, Ordering::SeqCst);
-            state.youtube_loading.store(true, Ordering::SeqCst);
-            let _ = layout_webviews(window);
-            let _ = window
-                .app_handle()
-                .emit(crate::core::events::YOUTUBE_LOADING, true);
-            tokio::time::sleep(Duration::from_millis(16)).await;
-        }
-        if let Some(prev) = prev_label.as_deref().and_then(|l| window.get_webview(l)) {
-            if prev_label.as_deref() != Some(target.webview_label.as_str()) {
-                let _ = prev.hide();
-            }
-        }
+        crate::window::layout::begin_youtube_surface_load(window, state, &target.webview_label);
         ensure_tab_webview(window, state, target).await?;
+        if !is_current_transition(window, state, generation, target) {
+            return Ok(());
+        }
         sync_active_visibility(window, state, &target.webview_label);
         let _ = layout_webviews(window);
-        if yt_visible {
-            schedule_loading_safety_timeout(window, target.webview_label.clone());
+        if let Some(webview) = window.get_webview(&target.webview_label) {
+            let _ = webview.eval(
+                "window.__ytdesktopReportSurfacePainted && window.__ytdesktopReportSurfacePainted();",
+            );
         }
     }
 
+    if !is_current_transition(window, state, generation, target) {
+        return Ok(());
+    }
     sync_active_tab_ui(window, state, target);
     if state.launcher_route_active.load(Ordering::SeqCst) {
         let _ = window.app_handle().emit("app://navigate", "home");

@@ -105,6 +105,7 @@ function BrowserImportDialog() {
         const result = await api.browserHistoryImport(selectedBrowser());
         if (currentOperation !== operation) return;
         historyImported = true;
+        document.dispatchEvent(new Event("storage:changed"));
         setStatus(result.imported > 0
           ? t("settings.browserImportDone", { count: result.imported, browser: result.browserName })
           : t("settings.browserImportEmpty", { browser: result.browserName }));

@@ -33,6 +33,8 @@
     "allow-theme-get",
     "allow-settings-get",
     "allow-settings-update",
+    "allow-storage-usage",
+    "allow-storage-optimize",
     "allow-extensions-list",
     "allow-extensions-refresh",
     "allow-extensions-install",

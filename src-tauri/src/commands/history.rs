@@ -74,16 +74,33 @@ pub async fn history_clear(
     let resolved = profile_id.unwrap_or_else(|| active_profile_id(&state));
     state.history.clear(Some(&resolved)).await?;
 
+    prune_thumbnails(&state, false).await
+}
+
+pub(super) async fn prune_thumbnails(state: &AppState, skip_recent: bool) -> AppResult<()> {
     let retained = state.history.retained_thumbnails().await?;
     let thumbnails = state.paths.thumbnails_dir.clone();
     tokio::task::spawn_blocking(move || {
-        for entry in std::fs::read_dir(thumbnails)?.flatten() {
+        if !crate::core::paths::plain_directory(&thumbnails) {
+            return Err(std::io::Error::other("invalid thumbnails directory"));
+        }
+        for entry in std::fs::read_dir(thumbnails)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            // Downloads can precede the transaction that references them.
+            if skip_recent && !entry.metadata()?.modified()?.elapsed()
+                .is_ok_and(|age| age.as_secs() >= 3600)
+            {
+                continue;
+            }
             let path = entry.path();
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
             if path.extension().is_some_and(|ext| ext == "jpg")
                 && valid_video_id(id) && !retained.contains(id)
             {
-                let _ = std::fs::remove_file(path);
+                std::fs::remove_file(path)?;
             }
         }
         Ok::<_, std::io::Error>(())

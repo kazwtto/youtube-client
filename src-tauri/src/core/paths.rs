@@ -12,18 +12,39 @@ pub(crate) fn isolated_tab_number(name: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
-#[cfg(windows)]
-fn plain_directory(path: &std::path::Path) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    const REPARSE_POINT: u32 = 0x400;
-    path.symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+pub(crate) const BROWSER_CACHES: &[&str] = &[
+    "GPUPersistentCache",
+    "ShaderCache",
+    "component_crx_cache",
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnGraphiteCache",
+    "Default/DawnWebGPUCache",
+];
+
+pub(crate) fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        meta.file_attributes() & REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
 }
 
-/// Discard only reconstructible caches of profiles absent from the restored session.
-/// Keep offline site data, cookies, extensions and their databases intact.
+pub(crate) fn plain_directory(path: &std::path::Path) -> bool {
+    path.symlink_metadata().is_ok_and(|meta| meta.is_dir() && !linked(&meta))
+}
+
+/// Return true if any disposable cache was inaccessible. Never descend into
+/// offline site data, cookies, extensions, symlinks or junctions.
 #[cfg(windows)]
-pub(crate) fn trim_closed_tab_caches(profiles: Vec<PathBuf>) {
+pub(crate) fn trim_closed_tab_caches(profiles: Vec<PathBuf>) -> bool {
+    let mut partial = false;
     for profile in profiles {
         let browser = profile.join("EBWebView");
         if !profile.parent().is_some_and(plain_directory)
@@ -32,21 +53,18 @@ pub(crate) fn trim_closed_tab_caches(profiles: Vec<PathBuf>) {
         {
             continue;
         }
-        let clear = |dir: PathBuf| {
-            if plain_directory(&dir) {
-                let _ = std::fs::remove_dir_all(dir);
-            }
-        };
-        for name in ["GPUPersistentCache", "ShaderCache", "component_crx_cache"] {
-            clear(browser.join(name));
-        }
         let default = browser.join("Default");
-        if plain_directory(&default) {
-            for name in ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"] {
-                clear(default.join(name));
+        for name in BROWSER_CACHES {
+            if name.starts_with("Default/") && !plain_directory(&default) {
+                continue;
+            }
+            let dir = browser.join(name);
+            if plain_directory(&dir) && std::fs::remove_dir_all(dir).is_err() {
+                partial = true;
             }
         }
     }
+    partial
 }
 
 /// Directories and files used by the application.

@@ -5,6 +5,7 @@ import { render } from "solid-js/web";
 import { getLocale, LANGUAGES, normalizeLanguage, setLanguage, t, type TranslationKey } from "../i18n";
 import { api, type AppSettings, type ThemeMode, type ThemeSummary, type TitlebarStyle, type UpdateCheckResult } from "../lib/api";
 import { animatePage, isMotionEnabled, waitForMotion } from "../lib/motion";
+import { StoragePanel } from "./storage";
 import { Icon } from "../components/icons";
 import { Select, type SelectOption } from "../components/select";
 import { SettingRow, SwitchSetting } from "../components/setting-row";
@@ -14,8 +15,18 @@ const THEME_NAME_KEYS: Record<string, TranslationKey> = {
   "high-contrast": "themes.highContrast.name",
 };
 
-const SETTINGS_TABS = ["appearance", "tabs", "pip", "history", "updates", "app"] as const;
+const SETTINGS_TABS = ["appearance", "tabs", "pip", "history", "storage", "updates", "app"] as const;
 type SettingsTab = (typeof SETTINGS_TABS)[number];
+
+const SETTINGS_LABELS: Record<SettingsTab, TranslationKey> = {
+  appearance: "settings.appearance",
+  tabs: "settings.tabsTitle",
+  pip: "settings.pipTitle",
+  history: "settings.historyTitle",
+  storage: "storage.title",
+  updates: "settings.updatesTitle",
+  app: "settings.application",
+};
 
 let requestedTab: SettingsTab | null = null;
 
@@ -36,7 +47,6 @@ function SettingsPage(props: SettingsPageProps) {
   const [activeTab, setActiveTab] = createSignal(props.initialTab);
   const [radius, setRadius] = createSignal(props.initial.theme.radius);
   const [horizontalTabs, setHorizontalTabs] = createSignal(window.matchMedia("(max-width: 900px)").matches);
-  const [clearingIsolated, setClearingIsolated] = createSignal(false);
   const [checkingUpdates, setCheckingUpdates] = createSignal(false);
   const [updateResult, setUpdateResult] = createSignal<UpdateCheckResult | null>(null);
   const [updateError, setUpdateError] = createSignal("");
@@ -190,22 +200,6 @@ function SettingsPage(props: SettingsPageProps) {
     if (focus) document.getElementById(`settings-tab-${tab}`)?.focus();
   };
 
-  const requestBrowserImport = (): void => {
-    document.dispatchEvent(new CustomEvent("app:browser-import"));
-  };
-
-  const clearIsolatedData = async (): Promise<void> => {
-    if (clearingIsolated()) return;
-    setClearingIsolated(true);
-    try {
-      await api.tabsClearIsolatedData();
-    } catch (error) {
-      console.error(error);
-    } finally {
-      setClearingIsolated(false);
-    }
-  };
-
   const handleTabKeyDown: JSX.EventHandlerUnion<HTMLElement, KeyboardEvent> = (event) => {
     const tab = (event.target as HTMLElement).dataset.tab as SettingsTab | undefined;
     if (!tab) return;
@@ -317,17 +311,7 @@ function SettingsPage(props: SettingsPageProps) {
           <nav class="settings-nav" role="tablist" aria-orientation={horizontalTabs() ? "horizontal" : "vertical"} aria-label={t("settings.title")} onKeyDown={handleTabKeyDown}>
             <For each={SETTINGS_TABS}>
               {(tab) => {
-                const key: TranslationKey = tab === "tabs"
-                  ? "settings.tabsTitle"
-                  : tab === "pip"
-                    ? "settings.pipTitle"
-                    : tab === "updates"
-                      ? "settings.updatesTitle"
-                      : tab === "app"
-                        ? "settings.application"
-                        : tab === "history"
-                          ? "settings.historyTitle"
-                          : "settings.appearance";
+                const key = SETTINGS_LABELS[tab];
                 return (
                   <button
                     type="button"
@@ -462,16 +446,6 @@ function SettingsPage(props: SettingsPageProps) {
                   { value: "60", label: t("tabs.autoSleepMinutes", { minutes: 60 }) },
                 ]} onChange={() => queueSave(0)} />
               } />
-              <SettingRow label={t("tabs.clearIsolatedTitle")} hint={t("tabs.clearIsolatedHint")} control={
-                <button
-                  type="button"
-                  class="yt-button yt-button--tonal"
-                  disabled={clearingIsolated()}
-                  onClick={() => void clearIsolatedData()}
-                >
-                  {t("tabs.clearIsolatedAction")}
-                </button>
-              } />
             </div>
           </section>
 
@@ -497,7 +471,10 @@ function SettingsPage(props: SettingsPageProps) {
                 <input class="yt-input yt-input--short" type="number" name="historyMinWatch" min="0" max="600" step="1" value={current().history.minimumWatchSecs} />
               </span>
             </label>
-            <SwitchSetting name="historyThumbnails" checked={current().history.keepThumbnails} label={t("settings.historyThumbnails")} />
+          </section>
+
+          <section id="settings-panel-storage" class="yt-section" role="tabpanel" aria-labelledby="settings-tab-storage" tabIndex={0} hidden={activeTab() !== "storage"}>
+            <StoragePanel active={activeTab() === "storage"} keepThumbnails={current().history.keepThumbnails} />
           </section>
 
           <section id="settings-panel-updates" class="yt-section" role="tabpanel" aria-labelledby="settings-tab-updates" tabIndex={0} hidden={activeTab() !== "updates"}>
@@ -604,11 +581,6 @@ function SettingsPage(props: SettingsPageProps) {
               hint={t("settings.openLastPageHint")}
             />
             <SwitchSetting name="minimizeToTray" checked={current().general.minimizeToTray} label={t("settings.minimizeToTray")} hint={t("settings.minimizeToTrayHint")} />
-            <SettingRow label={t("settings.browserDataTitle")} hint={t("settings.browserDataHint")} control={
-              <button type="button" class="yt-button yt-button--filled" onClick={requestBrowserImport}>
-                {t("settings.importBrowserData")}
-              </button>
-            } />
           </section>
 
         </form>

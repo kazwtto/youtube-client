@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -957,43 +956,4 @@ pub fn tab_open_action_menu(window: Window, state: State<'_, AppState>) -> AppRe
         let _ = window.app_handle().emit("tabs://open-action-menu", true);
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn tabs_clear_isolated_data(state: State<'_, AppState>) -> AppResult<u32> {
-    let active_isolated_ids: HashSet<String> = state
-        .tabs
-        .lock()
-        .map(|manager| {
-            manager
-                .snapshot()
-                .tabs
-                .into_iter()
-                .filter(|t| t.isolated)
-                .map(|t| t.id)
-                .collect()
-        })
-        .map_err(|_| AppError::State("tabs unavailable".into()))?;
-
-    let dir = state.paths.isolated_tabs_dir.clone();
-    let removed = tokio::task::spawn_blocking(move || -> u32 {
-        let mut count = 0u32;
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if crate::core::paths::isolated_tab_number(&name).is_some()
-                    && !active_isolated_ids.contains(&name)
-                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
-                    && std::fs::remove_dir_all(entry.path()).is_ok()
-                {
-                    count += 1;
-                }
-            }
-        }
-        count
-    })
-    .await
-    .unwrap_or(0);
-
-    Ok(removed)
 }

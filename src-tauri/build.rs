@@ -38,6 +38,8 @@ fn main() {
             "theme_get",
             "settings_get",
             "settings_update",
+            "storage_usage",
+            "storage_optimize",
             "extensions_list",
             "extensions_refresh",
             "extensions_install",

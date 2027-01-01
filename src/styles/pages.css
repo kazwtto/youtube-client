@@ -536,6 +536,120 @@
   flex-wrap: wrap;
 }
 
+/* Storage */
+.storage-overview {
+  margin-bottom: 24px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-elevated);
+  font-variant-numeric: tabular-nums;
+}
+
+.storage-header,
+.storage-optimize,
+.storage-list > div,
+.storage-list dt {
+  display: flex;
+  align-items: center;
+}
+
+.storage-header,
+.storage-list > div {
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.storage-header .yt-section__title {
+  color: var(--color-fg-muted);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.storage-total {
+  display: block;
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.storage-bar {
+  display: flex;
+  height: 12px;
+  overflow: hidden;
+  margin: 16px 0 20px;
+  border-radius: 99px;
+  background: var(--color-hover);
+}
+
+.storage-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 238px), 1fr));
+  gap: 10px 32px;
+  margin: 0 0 18px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.storage-list dt {
+  gap: 8px;
+}
+
+.storage-list dt span {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.storage-list dd {
+  margin: 0;
+  color: var(--color-fg-muted);
+  white-space: nowrap;
+}
+
+.storage-optimize {
+  flex-wrap: wrap;
+  gap: 12px 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--color-border);
+}
+
+.storage-optimize p {
+  flex: 1 1 220px;
+  margin: 0;
+  line-height: 18px;
+}
+
+.storage-feedback {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.storage-feedback:not(:empty) {
+  margin-top: 12px;
+}
+
+.storage-feedback [role="alert"] {
+  display: block;
+  color: var(--color-danger);
+}
+
+#settings-panel-storage .yt-switch {
+  margin-right: 2px;
+}
+
+@media (max-width: 600px) {
+  .storage-overview {
+    padding: 14px;
+  }
+
+  #settings-panel-storage .yt-setting {
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+}
+
 .settings-sidebar__meta {
   display: flex;
   flex-direction: column;

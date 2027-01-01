@@ -129,6 +129,26 @@ export interface TabState {
   lastActiveAt: number;
 }
 
+export interface StorageUsage {
+  executable: number;
+  browser: number;
+  isolated: number;
+  cache: number;
+  extensions: number;
+  history: number;
+  thumbnails: number;
+  session: number;
+  other: number;
+  closedProfiles: number;
+  incomplete: boolean;
+}
+
+export interface StorageOptimization {
+  usage: StorageUsage;
+  freed: number | null;
+  partial: boolean;
+}
+
 export interface TabSessionSnapshot {
   tabs: TabState[];
   activeTabId: string;
@@ -349,6 +369,10 @@ export const api = {
 
   updatesOpenUrl: (url: string): Promise<void> =>
     invoke<void>("updates_open_url", { url }),
+
+  storageUsage: (): Promise<StorageUsage> => invoke<StorageUsage>("storage_usage"),
+
+  storageOptimize: (): Promise<StorageOptimization> => invoke<StorageOptimization>("storage_optimize"),
 
   tabsClearIsolatedData: (): Promise<number> =>
     invoke<number>("tabs_clear_isolated_data"),

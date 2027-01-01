@@ -4,6 +4,7 @@ pub mod history;
 pub mod player;
 pub mod rpc;
 pub mod settings;
+pub mod storage;
 pub mod tabs;
 pub mod theme;
 pub mod updates;

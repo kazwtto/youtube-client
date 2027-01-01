@@ -76,6 +76,27 @@ impl HistoryRepository {
         }
     }
 
+    /// Manual maintenance also releases WAL space when no reader needs it.
+    pub async fn optimize_storage(&self) -> AppResult<()> {
+        if !self.path.try_exists()? {
+            return Ok(());
+        }
+        let pool = self.pool().await?;
+        let free: i64 = sqlx::query_scalar("PRAGMA freelist_count")
+            .fetch_one(pool)
+            .await?;
+        if free > 0 {
+            sqlx::query("VACUUM").execute(pool).await?;
+        }
+        let (busy, _, _) = sqlx::query_as::<_, (i64, i64, i64)>("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(pool)
+            .await?;
+        if busy != 0 {
+            return Err(AppError::Database("history is busy".into()));
+        }
+        Ok(())
+    }
+
     /// Lists history aggregated by video, with optional title/channel search and profile scope.
     pub async fn list(&self, query: HistoryQuery) -> AppResult<Vec<HistoryEntry>> {
         let pool = self.pool().await?;
@@ -423,6 +444,30 @@ mod tests {
             session_key: None,
             profile_id: "default".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn optimize_reclaims_free_pages_without_losing_history() -> AppResult<()> {
+        let path = temp_db("optimize");
+        let repo = HistoryRepository::new(&path);
+        repo.optimize_storage().await?;
+        assert!(!path.exists());
+        repo.record(event("abc", "Test", "Channel", None, 1_000)).await?;
+        let pool = repo.pool().await?;
+        sqlx::query("CREATE TABLE scratch AS SELECT zeroblob(262144) AS data")
+            .execute(pool).await?;
+        sqlx::query("DROP TABLE scratch").execute(pool).await?;
+        sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)").execute(pool).await?;
+        let before = path.metadata()?.len();
+        repo.optimize_storage().await?;
+        assert!(path.metadata()?.len() < before);
+        repo.optimize_storage().await?;
+        let rows = repo.list(HistoryQuery::default()).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "abc");
+        pool.close().await;
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
     }
 
     #[tokio::test]

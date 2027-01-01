@@ -236,6 +236,7 @@ function HistoryPage(props: { host: HTMLElement }) {
   let loadedCount = 0;
 
   const markNewEntries = (ids: Set<string>): void => {
+    if (props.host.hidden || props.host.getAttribute("aria-busy") === "true") return;
     setNewlyVisible(ids);
     if (entryAnimationTimer !== undefined) window.clearTimeout(entryAnimationTimer);
     if (ids.size > 0) entryAnimationTimer = window.setTimeout(() => setNewlyVisible(new Set<string>()), 200);
@@ -585,7 +586,6 @@ export async function refreshHistoryBeforeOpen(): Promise<void> {
   }
 }
 
-export async function renderHistory(host: HTMLElement): Promise<void> {
+export function renderHistory(host: HTMLElement): void {
   render(() => <HistoryPage host={host} />, host);
-  await refreshHistoryBeforeOpen();
 }

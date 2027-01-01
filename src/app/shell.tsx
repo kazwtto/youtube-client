@@ -1,4 +1,4 @@
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { createSignal, type Accessor } from "solid-js";
 import { render } from "solid-js/web";
 
@@ -7,8 +7,10 @@ import { TabBarView } from "../components/tab-bar";
 import { renderYoutubeContextMenu } from "../components/yt-context-menu";
 import { renderBrowserImportDialog } from "./browser-import-dialog";
 import { t } from "../i18n";
+import { setUiElevationSource } from "../lib/elevation";
+import { isMotionEnabled, waitForMotion } from "../lib/motion";
 import { api, type AppSettings, type AuthSnapshot, type RpcStatus, type YoutubeTitlebarIcons } from "../lib/api";
-import { renderExtensions } from "../pages/extensions";
+import { refreshExtensionsBeforeOpen, renderExtensions } from "../pages/extensions";
 import { refreshHistoryBeforeOpen, renderHistory } from "../pages/history";
 import { renderHome } from "../pages/home";
 import { renderRpc } from "../pages/rpc";
@@ -18,22 +20,6 @@ import { Router, type RouteId } from "./router";
 /// A page that has not loaded after this long is treated as a failure, which is
 /// the only moment the retry action is offered.
 const LOAD_FAILED_MS = 30_000;
-
-async function animateContentOutForYoutube(content: HTMLElement): Promise<void> {
-  if (
-    document.documentElement.dataset.motion === "off" ||
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    return;
-  }
-
-  content.classList.remove("content--youtube-exit");
-  void content.offsetWidth;
-  content.classList.add("content--youtube-exit");
-  const animations = content.getAnimations();
-  const animation = animations[animations.length - 1];
-  if (animation) await animation.finished.catch(() => undefined);
-}
 
 function LoadingOverlay(props: { failed: Accessor<boolean>; retry: () => void }) {
   return (
@@ -66,10 +52,10 @@ export function createShell(root: HTMLElement): void {
 
   const router = new Router(content);
   router
-    .register({ id: "home", render: renderHome, preservePreviousUntilActivated: true })
+    .register({ id: "home", render: renderHome })
     .register({ id: "settings", render: renderSettings })
-    .register({ id: "history", render: renderHistory, beforeActivate: refreshHistoryBeforeOpen })
-    .register({ id: "extensions", render: renderExtensions })
+    .register({ id: "history", render: renderHistory, refresh: refreshHistoryBeforeOpen })
+    .register({ id: "extensions", render: renderExtensions, refresh: refreshExtensionsBeforeOpen })
     .register({ id: "rpc", render: renderRpc });
 
   const navigate = (id: RouteId): void => {
@@ -122,10 +108,18 @@ export function createShell(root: HTMLElement): void {
   let youtubeLoading = true;
   let slowTimer: number | undefined;
   let currentRoute: RouteId = "home";
+  let cover: Animation | undefined;
+
+  const releaseCover = (): void => {
+    cover?.cancel();
+    cover = undefined;
+    setUiElevationSource("youtube-load", false);
+  };
 
   const syncLoading = (): void => {
     const visible = currentRoute === "home" && youtubeLoading;
     loading.hidden = !visible;
+    setLoadingFailed(false);
 
     if (slowTimer !== undefined) {
       window.clearTimeout(slowTimer);
@@ -133,7 +127,7 @@ export function createShell(root: HTMLElement): void {
     }
 
     if (!visible) {
-      setLoadingFailed(false);
+      releaseCover();
       return;
     }
 
@@ -216,21 +210,55 @@ export function createShell(root: HTMLElement): void {
   }).then(() => api.requestYoutubeTitlebarIcons()).catch(() => undefined);
 
   let loadingEventVersion = 0;
-  const applyYoutubeLoading = (loading: boolean, version: number): void => {
+  let loadingGeneration = -1;
+  const applyYoutubeLoading = async (next: boolean, version: number): Promise<void> => {
     if (version !== loadingEventVersion) return;
-    youtubeLoading = loading;
+    // One reversible animation spans the whole navigation. Its opaque end
+    // covers WebView creation. The destination itself never starts a late fade.
+    if (currentRoute === "home" && isMotionEnabled()) {
+      if (next && !youtubeLoading) {
+        setUiElevationSource("youtube-load", true);
+        loading.hidden = false;
+        if (cover) {
+          cover.playbackRate = 1;
+          cover.play();
+        } else {
+          cover = loading.animate([{ opacity: 0 }, { opacity: 1 }], {
+            duration: 145, easing: "ease-in-out", fill: "both",
+          });
+        }
+      } else if (!next && cover) {
+        youtubeLoading = false;
+        cover.reverse();
+        await waitForMotion([cover], 200);
+        if (version !== loadingEventVersion) return;
+      }
+    }
+    youtubeLoading = next;
     syncLoading();
+    if (next && cover) {
+      await waitForMotion([cover], 200);
+      if (version === loadingEventVersion) cover?.finish();
+    }
   };
 
-  void listen<boolean>("youtube://loading", (event) => {
+  void listen<{ loading: boolean; generation: number }>("youtube://loading", async ({ payload }) => {
+    if (payload.generation < loadingGeneration) return;
+    loadingGeneration = payload.generation;
     const version = ++loadingEventVersion;
-    applyYoutubeLoading(event.payload, version);
+    await applyYoutubeLoading(payload.loading, version);
+    if (!payload.loading || version !== loadingEventVersion) return;
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      if (version === loadingEventVersion) {
+        void emit(`youtube://cover-ready-${payload.generation}`).catch(() => undefined);
+      }
+    }));
   }).then(async () => {
     const version = loadingEventVersion;
     try {
       const loadingState = await api.youtubeLoadingState();
       if (version === loadingEventVersion) {
-        applyYoutubeLoading(loadingState, version);
+        await applyYoutubeLoading(loadingState, version);
       }
     } catch {
       // The event listener remains the source of updates if reconciliation fails.
@@ -247,17 +275,7 @@ export function createShell(root: HTMLElement): void {
     syncLoading();
 
     if (route.id === "home") {
-      // Reveal the already-running YouTube surface by fading the launcher away.
-      if (returningToYoutube && !youtubeLoading) {
-        await animateContentOutForYoutube(content);
-      }
-      if (update !== routeUpdate) {
-        content.classList.remove("content--youtube-exit");
-        return;
-      }
-
       content.dataset.youtube = "true";
-      content.classList.remove("content--youtube-exit");
       await api.setLauncherRouteActive(false).catch(() => undefined);
       if (update !== routeUpdate) {
         if (router.currentId !== "home") {
@@ -271,7 +289,6 @@ export function createShell(root: HTMLElement): void {
         "eval:if (!location.hostname.includes('youtube.com')) location.href = 'https://www.youtube.com'",
       );
     } else {
-      content.classList.remove("content--youtube-exit");
       content.dataset.youtube = "false";
       // Leave YouTube rendered underneath; only change which native WebView is in front.
       await api.setLauncherRouteActive(true).catch(() => undefined);

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use crate::core::error::{AppError, AppResult};
@@ -8,7 +8,12 @@ use crate::rpc::model::now_millis;
 use super::model::{TabSessionSnapshot, TabState, DEFAULT_YOUTUBE_URL};
 
 struct DebouncedWriter {
-    pending: Arc<(Mutex<Option<String>>, Condvar)>,
+    sender: mpsc::Sender<SessionWrite>,
+}
+
+struct SessionWrite {
+    snapshot: TabSessionSnapshot,
+    flushed: Option<mpsc::Sender<AppResult<()>>>,
 }
 
 fn new_history_profile(id: &str) -> String {
@@ -17,50 +22,58 @@ fn new_history_profile(id: &str) -> String {
     format!("history-{id}-{}-{time}", std::process::id())
 }
 
+fn encode_session(session: &TabSessionSnapshot) -> AppResult<Vec<u8>> {
+    let mut value = serde_json::to_value(session)?;
+    // These fields describe the current WebView process, never a restored tab.
+    if let Some(tabs) = value["tabs"].as_array_mut() {
+        for tab in tabs {
+            if let Some(fields) = tab.as_object_mut() {
+                fields.retain(|key, value| {
+                    !value.is_null() && !matches!(key.as_str(),
+                        "sleeping" | "needsReload" | "isPlaying" | "canGoBack" | "canGoForward")
+                });
+            }
+        }
+    }
+    Ok(serde_json::to_vec(&value)?)
+}
+
+fn write_session(path: &std::path::Path, session: &TabSessionSnapshot) -> AppResult<()> {
+    let temp = path.with_extension("json.tmp");
+    std::fs::write(&temp, encode_session(session)?)?;
+    std::fs::rename(temp, path)?;
+    Ok(())
+}
+
 impl DebouncedWriter {
-    fn new(path: PathBuf) -> Self {
-        let pending: Arc<(Mutex<Option<String>>, Condvar)> =
-            Arc::new((Mutex::new(None), Condvar::new()));
-        let worker_state = Arc::clone(&pending);
+    fn new(path: PathBuf) -> AppResult<Self> {
+        let (sender, receiver) = mpsc::channel::<SessionWrite>();
         std::thread::Builder::new()
             .name("tabs-session-writer".into())
             .spawn(move || {
-                let (lock, cvar) = &*worker_state;
-                loop {
-                    let mut guard = match lock.lock() {
-                        Ok(g) => g,
-                        Err(_) => return,
-                    };
-                    while guard.is_none() {
-                        guard = match cvar.wait(guard) {
-                            Ok(g) => g,
-                            Err(_) => return,
-                        };
+                while let Ok(mut write) = receiver.recv() {
+                    // Coalesce before serialization. A flush runs in the same queue,
+                    // so an older pending write cannot overwrite the final state.
+                    let deadline = std::time::Instant::now() + Duration::from_millis(220);
+                    while write.flushed.is_none() {
+                        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                        let Ok(next) = receiver.recv_timeout(wait) else { break };
+                        write = next;
                     }
-                    // Coalesce rapid consecutive saves (page loads, nav updates, tab switches).
-                    let _ = cvar.wait_timeout(guard, Duration::from_millis(220));
-                    let payload = match lock.lock() {
-                        Ok(mut g) => g.take(),
-                        Err(_) => return,
-                    };
-                    if let Some(raw) = payload {
-                        let temp = path.with_extension("json.tmp");
-                        if std::fs::write(&temp, raw).is_ok() {
-                            let _ = std::fs::rename(&temp, &path);
-                        }
+                    let result = write_session(&path, &write.snapshot);
+                    if let Some(done) = write.flushed {
+                        let _ = done.send(result);
+                    } else if let Err(error) = result {
+                        eprintln!("Failed to save tabs: {error}");
                     }
                 }
-            })
-            .ok();
-        Self { pending }
+            })?;
+        Ok(Self { sender })
     }
 
-    fn schedule(&self, raw: String) {
-        let (lock, cvar) = &*self.pending;
-        if let Ok(mut guard) = lock.lock() {
-            *guard = Some(raw);
-            cvar.notify_one();
-        }
+    fn schedule(&self, write: SessionWrite) -> AppResult<()> {
+        self.sender.send(write)
+            .map_err(|_| AppError::State("tab session writer unavailable".into()))
     }
 }
 
@@ -73,7 +86,6 @@ pub enum CloseTabOutcome {
 }
 
 pub struct TabManager {
-    path: PathBuf,
     writer: DebouncedWriter,
     session: TabSessionSnapshot,
     closed_history: Vec<TabState>,
@@ -81,11 +93,16 @@ pub struct TabManager {
 }
 
 impl TabManager {
-    pub fn load(path: PathBuf, initial_url: Option<String>) -> AppResult<Self> {
+    pub fn load(path: PathBuf, initial_url: Option<String>, profile_seq: u64) -> AppResult<Self> {
         let mut session = if path.exists() {
-            match std::fs::read_to_string(&path) {
-                Ok(raw) => serde_json::from_str::<TabSessionSnapshot>(&raw).unwrap_or_default(),
-                Err(_) => TabSessionSnapshot::default(),
+            let raw = std::fs::read_to_string(&path)?;
+            match serde_json::from_str::<TabSessionSnapshot>(&raw) {
+                Ok(session) => session,
+                Err(_) => {
+                    let backup = path.with_extension(format!("invalid-{}.json", now_millis()));
+                    std::fs::copy(&path, backup)?;
+                    TabSessionSnapshot::default()
+                }
             }
         } else {
             let mut defaults = TabSessionSnapshot::default();
@@ -113,6 +130,8 @@ impl TabManager {
             }
             tab.sleeping = tab.id != session.active_tab_id;
             tab.is_playing = false;
+            tab.can_go_back = false;
+            tab.can_go_forward = false;
             tab.needs_reload = false;
         }
 
@@ -131,14 +150,17 @@ impl TabManager {
         let next_tab_seq = session
             .tabs
             .iter()
-            .filter_map(|t| t.id.strip_prefix("tab-").and_then(|n| n.parse::<u64>().ok()))
+            .flat_map(|t| [t.id.strip_prefix("tab-"), t.webview_label.strip_prefix("yt-tab-")])
+            .flatten()
+            .filter_map(|value| value.parse::<u64>().ok())
+            .chain([profile_seq])
             .max()
             .unwrap_or(1)
-            + 1;
+            .checked_add(1)
+            .ok_or_else(|| AppError::State("tab sequence exhausted".into()))?;
 
-        let writer = DebouncedWriter::new(path.clone());
+        let writer = DebouncedWriter::new(path)?;
         let manager = Self {
-            path,
             writer,
             session,
             closed_history: Vec::new(),
@@ -193,14 +215,20 @@ impl TabManager {
             .find(|t| t.webview_label == label)
     }
 
+    fn allocate_sequence(&mut self) -> AppResult<u64> {
+        let seq = self.next_tab_seq;
+        self.next_tab_seq = seq.checked_add(1)
+            .ok_or_else(|| AppError::State("tab sequence exhausted".into()))?;
+        Ok(seq)
+    }
+
     pub fn create_tab(
         &mut self,
         isolated: bool,
         url: Option<String>,
         activate: bool,
     ) -> AppResult<TabState> {
-        let seq = self.next_tab_seq;
-        self.next_tab_seq += 1;
+        let seq = self.allocate_sequence()?;
         let id = format!("tab-{seq}");
         let (account_name, account_handle, avatar_url) = if isolated {
             (None, None, None)
@@ -352,11 +380,11 @@ impl TabManager {
     }
 
     pub fn reopen_last_closed(&mut self) -> AppResult<Option<TabState>> {
-        let Some(mut last) = self.closed_history.pop() else {
+        if self.closed_history.is_empty() {
             return Ok(None);
-        };
-        let seq = self.next_tab_seq;
-        self.next_tab_seq += 1;
+        }
+        let seq = self.allocate_sequence()?;
+        let Some(mut last) = self.closed_history.pop() else { return Ok(None) };
         // Keep the original `id` for isolated tabs so reopening restores the same WebView folder and history.
         if !last.isolated {
             last.id = format!("tab-{seq}");
@@ -413,16 +441,54 @@ impl TabManager {
     }
 
     pub fn save_now(&self) -> AppResult<()> {
-        let raw = serde_json::to_string_pretty(&self.session)?;
-        let temp = self.path.with_extension("json.tmp");
-        std::fs::write(&temp, raw)?;
-        std::fs::rename(&temp, &self.path)?;
-        Ok(())
+        let (done, receiver) = mpsc::channel();
+        self.writer.schedule(SessionWrite {
+            snapshot: self.snapshot(),
+            flushed: Some(done),
+        })?;
+        receiver.recv().map_err(|_| AppError::State("tab session flush failed".into()))?
     }
 
     pub fn save(&self) -> AppResult<()> {
-        let raw = serde_json::to_string_pretty(&self.session)?;
-        self.writer.schedule(raw);
+        self.writer.schedule(SessionWrite {
+            snapshot: self.snapshot(),
+            flushed: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_session_preserves_profiles_and_flushes_latest_change() -> AppResult<()> {
+        let dir = std::env::temp_dir().join(format!("yt-tabs-{}-{}", std::process::id(), now_millis()));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("tabs.json");
+        let mut legacy = TabSessionSnapshot::default();
+        legacy.tabs[0].webview_label = "yt-tab-9".into();
+        legacy.tabs[0].can_go_back = true;
+        legacy.tabs[0].history_profile_id = Some("old-profile".into());
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy)?)?;
+        let mut manager = TabManager::load(path.clone(), None, 12)?;
+        let tab = manager.create_tab(true, None, true)?;
+        assert_eq!(tab.id, "tab-13");
+        manager.set_pinned(&tab.id, true)?;
+        manager.save_now()?;
+        let compact = std::fs::read(&path)?;
+        let pretty = serde_json::to_vec_pretty(&manager.snapshot())?;
+        println!("session bytes: {} -> {}", pretty.len(), compact.len());
+        assert!(compact.len() < pretty.len());
+        let restored: TabSessionSnapshot = serde_json::from_slice(&compact)?;
+        assert_eq!(restored.active_tab_id, tab.id);
+        let pinned = &restored.tabs[0];
+        assert!(pinned.pinned);
+        assert_eq!(pinned.id, tab.id);
+        assert_eq!(pinned.history_profile_id, tab.history_profile_id);
+        assert_eq!(restored.tabs[1].history_scope(true), "old-profile");
+        assert!(!restored.tabs[1].can_go_back);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

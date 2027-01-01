@@ -236,7 +236,7 @@ function ExtensionsPage(props: ExtensionsPageProps) {
   };
 
   onMount(() => {
-    const activate = (): void => void refresh();
+    refreshByHost.set(props.host, refresh);
     const onDragOver = (event: DragEvent): void => {
       if (!event.dataTransfer?.types.includes("Files")) return;
       event.preventDefault();
@@ -245,7 +245,6 @@ function ExtensionsPage(props: ExtensionsPageProps) {
     const onDragLeave = (event: DragEvent): void => {
       if (event.target === event.currentTarget || event.relatedTarget === null) setDropActive(false);
     };
-    props.host.addEventListener("page:activated", activate);
     props.host.addEventListener("dragover", onDragOver);
     props.host.addEventListener("dragleave", onDragLeave);
 
@@ -269,10 +268,8 @@ function ExtensionsPage(props: ExtensionsPageProps) {
     } catch (error) {
       console.warn("Could not register onDragDropEvent", error);
     }
-    void refresh();
-
     onCleanup(() => {
-      props.host.removeEventListener("page:activated", activate);
+      refreshByHost.delete(props.host);
       props.host.removeEventListener("dragover", onDragOver);
       props.host.removeEventListener("dragleave", onDragLeave);
     });
@@ -383,6 +380,12 @@ function ExtensionsPage(props: ExtensionsPageProps) {
       </dialog>
     </>
   );
+}
+
+const refreshByHost = new WeakMap<HTMLElement, () => Promise<void>>();
+
+export function refreshExtensionsBeforeOpen(host: HTMLElement) {
+  return refreshByHost.get(host)?.();
 }
 
 export function renderExtensions(host: HTMLElement): void {

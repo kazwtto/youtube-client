@@ -23,7 +23,7 @@ pub async fn settings_update(
     state: State<'_, AppState>,
     settings: AppSettings,
 ) -> AppResult<AppSettings> {
-    let (previous_language, previous_masthead, next) = {
+    let (previous_language, previous_masthead, previous_theme, next) = {
         let mut store = state
             .settings
             .write()
@@ -41,6 +41,7 @@ pub async fn settings_update(
         (
             previous_language,
             previous_masthead,
+            current.theme,
             store.replace(incoming)?,
         )
     };
@@ -56,11 +57,13 @@ pub async fn settings_update(
         );
     }
 
-    let system_dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
-    if let Ok(resolved) = ThemeService::resolve(&next.theme, system_dark) {
-        let _ = ThemeService::apply_to_window(&window, &resolved);
-        let _ = ThemeService::apply_to_youtube(&window, &resolved);
-        let _ = window.app_handle().emit(events::THEME_CHANGED, &resolved);
+    if previous_theme != next.theme {
+        let system_dark = matches!(window.theme(), Ok(tauri::Theme::Dark));
+        if let Ok(resolved) = ThemeService::resolve(&next.theme, system_dark) {
+            let _ = ThemeService::apply_to_window(&window, &resolved);
+            let _ = ThemeService::apply_to_youtube(&window, &resolved);
+            let _ = window.app_handle().emit(events::THEME_CHANGED, &resolved);
+        }
     }
 
     state

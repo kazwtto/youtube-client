@@ -1148,6 +1148,7 @@ export function TabBarView(props: { shell: HTMLElement }) {
                           classList={{
                             "is-active": isActive(),
                             "is-highlighted": actionHighlight() === rowIdx(),
+                            "is-closing": closingTabIds().includes(tab.id),
                             "is-isolated": tab.isolated,
                             "is-sleeping": tab.sleeping,
                           }}

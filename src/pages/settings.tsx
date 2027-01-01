@@ -4,6 +4,7 @@ import { render } from "solid-js/web";
 
 import { getLocale, LANGUAGES, normalizeLanguage, setLanguage, t, type TranslationKey } from "../i18n";
 import { api, type AppSettings, type ThemeMode, type ThemeSummary, type TitlebarStyle, type UpdateCheckResult } from "../lib/api";
+import { animatePage, isMotionEnabled, waitForMotion } from "../lib/motion";
 import { Icon } from "../components/icons";
 import { Select, type SelectOption } from "../components/select";
 import { SettingRow, SwitchSetting } from "../components/setting-row";
@@ -41,7 +42,7 @@ function SettingsPage(props: SettingsPageProps) {
   const [updateError, setUpdateError] = createSignal("");
   let form!: HTMLFormElement;
   let timer: number | undefined;
-  const panelAnimationTimers = new Map<SettingsTab, number>();
+  let finishPanelTransition: (() => void) | undefined;
   let saving = false;
   let pending = false;
   let editVersion = 0;
@@ -167,19 +168,24 @@ function SettingsPage(props: SettingsPageProps) {
       if (focus) document.getElementById(`settings-tab-${tab}`)?.focus();
       return;
     }
-    setActiveTab(tab);
+    finishPanelTransition?.();
+    const previous = document.getElementById(`settings-panel-${activeTab()}`);
     const panel = document.getElementById(`settings-panel-${tab}`);
-    if (panel) {
-      const previousTimer = panelAnimationTimers.get(tab);
-      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
-      panel.classList.remove("settings-panel--enter");
-      void panel.offsetWidth;
-      panel.classList.add("settings-panel--enter");
-      const animationTimer = window.setTimeout(() => {
-        panel.classList.remove("settings-panel--enter");
-        panelAnimationTimers.delete(tab);
-      }, 180);
-      panelAnimationTimers.set(tab, animationTimer);
+    const animate = previous && panel && isMotionEnabled() && previous.getClientRects().length > 0;
+    setActiveTab(tab);
+    if (animate) {
+      previous.hidden = false;
+      previous.inert = true;
+      const animations = [animatePage(previous, "out"), animatePage(panel, "in")];
+      const finish = (): void => {
+        if (finishPanelTransition !== finish) return;
+        finishPanelTransition = undefined;
+        previous.hidden = true;
+        previous.inert = false;
+        for (const animation of animations) animation.cancel();
+      };
+      finishPanelTransition = finish;
+      void waitForMotion(animations).then(finish);
     }
     if (focus) document.getElementById(`settings-tab-${tab}`)?.focus();
   };
@@ -260,8 +266,7 @@ function SettingsPage(props: SettingsPageProps) {
     unlistenUpdates?.();
     document.removeEventListener("settings:tab", onRequestedTabEvent);
     if (timer !== undefined) window.clearTimeout(timer);
-    for (const animationTimer of panelAnimationTimers.values()) window.clearTimeout(animationTimer);
-    panelAnimationTimers.clear();
+    finishPanelTransition?.();
   });
 
   onMount(() => {

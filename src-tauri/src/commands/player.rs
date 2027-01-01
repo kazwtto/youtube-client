@@ -229,7 +229,7 @@ fn record_history(
             return;
         }
 
-        let thumbnail_url = if keep_thumbnails {
+        let thumbnail_url = if keep_thumbnails && super::history::valid_video_id(&record.video_id) {
             if let Some(url) = &record.thumbnail_url {
                 let video_id = &record.video_id;
                 let file_path = thumbnails_dir.join(format!("{}.jpg", video_id));

@@ -1,10 +1,11 @@
+import { isMotionEnabled, animatePage, waitForMotion } from "../lib/motion";
+
 export type RouteId = "home" | "settings" | "history" | "extensions" | "rpc";
 
 export interface RouteDefinition {
   id: RouteId;
   render: (host: HTMLElement) => void | Promise<void>;
-  beforeActivate?: (host: HTMLElement) => void | Promise<void>;
-  preservePreviousUntilActivated?: boolean;
+  refresh?: (host: HTMLElement) => void | Promise<void>;
 }
 
 export type RouteListener = (route: RouteDefinition) => void | Promise<void>;
@@ -16,6 +17,7 @@ export class Router {
   private readonly listeners = new Set<RouteListener>();
   private current: RouteId = "home";
   private navigation = 0;
+  private animations: Animation[] = [];
 
   constructor(private readonly host: HTMLElement) {}
 
@@ -36,95 +38,95 @@ export class Router {
     this.listeners.add(listener);
   }
 
+  private mount(route: RouteDefinition): HTMLElement {
+    const existing = this.containers.get(route.id);
+    if (existing) return existing;
+
+    const page = document.createElement("div");
+    page.className = `page-container page-container--${route.id}`;
+    page.dataset.routeId = route.id;
+    page.hidden = true;
+    this.containers.set(route.id, page);
+    this.host.append(page);
+    // Start the transition in this turn, before rendering or awaiting IPC.
+    const rendering = Promise.resolve().then(() => route.render(page)).finally(() => {
+      this.pendingRenders.delete(route.id);
+    });
+    this.pendingRenders.set(route.id, rendering);
+    return page;
+  }
+
   async navigate(id: RouteId): Promise<void> {
     const route = this.routes.get(id);
     if (!route) return;
+    const previous = this.current;
+    const outgoing = this.containers.get(previous);
+    if (id === previous && outgoing && !outgoing.hidden && !this.animations.length) return;
 
     const navigation = ++this.navigation;
-    const previousId = this.current;
-    const changedRoute = id !== this.current;
-    this.current = id;
+    const target = this.mount(route);
+    const animate = outgoing && !outgoing.hidden && isMotionEnabled();
+    const opacity = (element: HTMLElement) => element.hidden ? 0 : Number(getComputedStyle(element).opacity);
+    const hostOpacity = previous === "home" ? 0 : opacity(this.host);
+    // Preserve the actual blend on interruption, including a quick reversal.
+    const visible = Array.from(this.containers.values()).filter((page) => !page.hidden);
+    const weights = new Map(visible.map((page) => [page, opacity(page)]));
+    const returning = animate && id === "home" && previous !== "home";
+    this.animations = this.animations.filter((animation) => {
+      // Cancelling a page fade restores its full opacity. Keep the current
+      // blend while the whole launcher fades back into YouTube.
+      if (returning && (animation.effect as KeyframeEffect)?.target !== this.host) return true;
+      animation.cancel();
+      return false;
+    });
 
-    let targetContainer = this.containers.get(id);
-    if (!changedRoute && targetContainer && !targetContainer.hidden) {
-      return;
-    }
-    if (!targetContainer) {
-      targetContainer = document.createElement("div");
-      targetContainer.className = `page-container page-container--${id}`;
-      targetContainer.dataset.routeId = id;
-      targetContainer.hidden = true;
-      this.containers.set(id, targetContainer);
-      this.host.append(targetContainer);
-      const rendering = Promise.resolve().then(() => route.render(targetContainer!)).then(() => undefined);
-      this.pendingRenders.set(id, rendering);
-      try {
-        await rendering;
-      } catch (error) {
-        if (this.pendingRenders.get(id) === rendering) this.pendingRenders.delete(id);
-        if (this.containers.get(id) === targetContainer) this.containers.delete(id);
-        targetContainer.remove();
-        throw error;
-      }
-      if (this.pendingRenders.get(id) === rendering) this.pendingRenders.delete(id);
-      if (navigation !== this.navigation) {
-        return;
-      }
-    } else {
-      const rendering = this.pendingRenders.get(id);
-      if (rendering) {
-        await rendering;
-        if (navigation !== this.navigation) return;
-      }
-    }
-
-    const activateTarget = (): void => {
-      for (const [routeId, container] of this.containers) container.hidden = routeId !== id;
-      targetContainer!.hidden = false;
-    };
-
-    let entryAnimationTarget: HTMLElement | undefined;
-
-    if (changedRoute && route.beforeActivate) {
-      await route.beforeActivate(targetContainer);
+    if (returning) {
+      this.animations.push(animatePage(this.host, "out", hostOpacity));
+      await waitForMotion(this.animations);
       if (navigation !== this.navigation) return;
+      for (const animation of this.animations) animation.cancel();
+      this.animations = [];
     }
-    if (changedRoute) targetContainer.dispatchEvent(new CustomEvent("page:activated", { bubbles: true }));
-
-    // Keep the current launcher page painted until the destination is ready.
-    // Local pages enter only after their webview is in front of YouTube.
-    if (!route.preservePreviousUntilActivated) {
-      const outgoing = this.containers.get(previousId);
-      if (changedRoute && outgoing && !outgoing.hidden && id !== "home") {
-        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-        if (!reduced) {
-          const animation = outgoing.animate(
-            [{ opacity: 1, transform: "translateY(0)" }, { opacity: 0, transform: "translateY(-3px)" }],
-            { duration: 90, easing: "ease-in", fill: "both" },
-          );
-          await animation.finished.catch(() => undefined);
-          animation.cancel();
-          if (navigation !== this.navigation) return;
-        }
-      }
-      activateTarget();
-      if (id !== "home" && changedRoute) {
-        targetContainer.classList.remove("page-container--enter");
-        void targetContainer.offsetWidth;
-        targetContainer.classList.add("page-container--enter", "page-container--enter-paused");
-        entryAnimationTarget = targetContainer;
-      }
+    this.current = id;
+    target.hidden = false;
+    target.inert = false;
+    for (const page of visible) {
+      if (page === target) continue;
+      page.inert = true;
+      const weight = weights.get(page) ?? 0;
+      if (animate && weight > 0 && page.dataset.routeId !== "home" && id !== "home") {
+        this.animations.push(animatePage(page, "out", weight));
+      } else page.hidden = true;
     }
 
-    for (const listener of this.listeners) {
-      await listener(route);
-      if (navigation !== this.navigation) {
-        entryAnimationTarget?.classList.remove("page-container--enter-paused");
-        return;
-      }
+    if (animate && id !== "home") {
+      if (hostOpacity < 1) this.animations.push(animatePage(this.host, "in", hostOpacity));
+      if (previous !== "home") this.animations.push(animatePage(target, "in", weights.get(target) ?? 0));
     }
+    const finished = waitForMotion(this.animations).then(() => {
+      if (navigation !== this.navigation) return;
+      for (const [key, page] of this.containers) page.hidden = key !== id;
+      for (const animation of this.animations) animation.cancel();
+      this.animations = [];
+    });
 
-    if (route.preservePreviousUntilActivated) activateTarget();
-    entryAnimationTarget?.classList.remove("page-container--enter-paused");
+    target.setAttribute("aria-busy", "true");
+    try {
+      const updates = [...this.listeners].map((listener) => listener(route));
+      const rendering = this.pendingRenders.get(id);
+      if (rendering) await rendering;
+      if (navigation !== this.navigation) return;
+      await Promise.all([finished, ...updates, route.refresh?.(target)]);
+    } catch (error) {
+      if (navigation === this.navigation && !target.hasChildNodes() && id !== "home") {
+        this.containers.delete(id);
+        target.remove();
+        await this.navigate(previous);
+      }
+      throw error;
+    } finally {
+      if (navigation === this.navigation) target.removeAttribute("aria-busy");
+    }
   }
+
 }

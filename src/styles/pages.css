@@ -578,8 +578,14 @@
   flex: none;
 }
 
-.settings-panel--enter {
-  animation: ytdesktop-content-enter 160ms ease-out both;
+#settings-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: start;
+}
+
+#settings-form > [role="tabpanel"] {
+  grid-area: 1 / 1;
 }
 
 .settings {

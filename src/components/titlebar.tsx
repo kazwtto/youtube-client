@@ -187,7 +187,7 @@ function TitlebarContent(props: { actions: TitlebarActions; bar: HTMLElement; st
   });
 
   createEffect(() => {
-    const menuOpen = activeMenu() !== null;
+    const menuOpen = activeMenu() !== null || extensionMenuOpen();
     const hasSuggestions = suggestions().length > 0;
     if (menuOpen || hasSuggestions) {
       if (elevationDropTimer !== undefined) {
@@ -204,7 +204,7 @@ function TitlebarContent(props: { actions: TitlebarActions; bar: HTMLElement; st
       if (elevationDropTimer !== undefined) window.clearTimeout(elevationDropTimer);
       elevationDropTimer = window.setTimeout(() => {
         elevationDropTimer = undefined;
-        if (activeMenu() === null && suggestions().length === 0) {
+        if (activeMenu() === null && !extensionMenuOpen() && suggestions().length === 0) {
           setUiElevationSource("titlebar", false);
         }
       }, 150);

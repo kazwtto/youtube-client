@@ -4,6 +4,51 @@ use tauri::{AppHandle, Manager};
 
 use crate::core::error::AppResult;
 
+pub(crate) fn isolated_tab_number(name: &str) -> Option<u64> {
+    let digits = name.strip_prefix("tab-")?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+#[cfg(windows)]
+fn plain_directory(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && m.file_attributes() & REPARSE_POINT == 0)
+}
+
+/// Discard only reconstructible caches of profiles absent from the restored session.
+/// Keep offline site data, cookies, extensions and their databases intact.
+#[cfg(windows)]
+pub(crate) fn trim_closed_tab_caches(profiles: Vec<PathBuf>) {
+    for profile in profiles {
+        let browser = profile.join("EBWebView");
+        if !profile.parent().is_some_and(plain_directory)
+            || !plain_directory(&profile)
+            || !plain_directory(&browser)
+        {
+            continue;
+        }
+        let clear = |dir: PathBuf| {
+            if plain_directory(&dir) {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        };
+        for name in ["GPUPersistentCache", "ShaderCache", "component_crx_cache"] {
+            clear(browser.join(name));
+        }
+        let default = browser.join("Default");
+        if plain_directory(&default) {
+            for name in ["Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache"] {
+                clear(default.join(name));
+            }
+        }
+    }
+}
+
 /// Directories and files used by the application.
 #[derive(Debug, Clone)]
 pub struct AppPaths {
@@ -65,5 +110,41 @@ impl AppPaths {
         } else {
             self.profiles_dir.join("default")
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_disposable_webview_caches_are_trimmed() -> std::io::Result<()> {
+        assert_eq!(isolated_tab_number("tab-45"), Some(45));
+        assert_eq!(isolated_tab_number("tab-1-backup"), None);
+        assert_eq!(isolated_tab_number("tab-"), None);
+        let root = std::env::temp_dir().join(format!("yt-cache-test-{}", std::process::id()));
+        std::fs::create_dir(&root)?;
+        let profile = root.join("tab-45");
+        let browser = profile.join("EBWebView");
+        let keep = [
+            "Default/Network",
+            "Default/Service Worker/CacheStorage",
+            "Default/Local Extension Settings",
+            "Default/IndexedDB",
+        ];
+        let discard = ["Default/Cache", "Default/GPUCache", "GPUPersistentCache"];
+        for name in keep.iter().chain(&discard) {
+            let dir = browser.join(name);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join("example"), b"test")?;
+        }
+        trim_closed_tab_caches(vec![profile]);
+        for name in keep {
+            assert!(browser.join(name).join("example").is_file());
+        }
+        for name in discard {
+            assert!(!browser.join(name).exists());
+        }
+        std::fs::remove_dir_all(root)
     }
 }

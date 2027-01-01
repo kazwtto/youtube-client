@@ -60,14 +60,12 @@ fn dispatch_tab_motion(
     webview: &tauri::Webview,
     generation: u64,
     phase: &str,
-    direction: i32,
-    vertical: bool,
     background: &str,
 ) -> tauri::Result<()> {
     let script = include_str!("../../../injected/tab-transition.js");
     let color = serde_json::Value::String(background.to_owned());
     webview.eval(format!(
-        "({script})({generation},'{phase}',{direction},{vertical},{color});"
+        "({script})({generation},'{phase}',{color});"
     ))
 }
 
@@ -124,39 +122,6 @@ async fn prepare_tab_motion(
         return false;
     }
 
-    let settings = state
-        .settings
-        .read()
-        .ok()
-        .map(|s| s.snapshot().tabs.layout)
-        .unwrap_or_default();
-    let vertical = matches!(
-        settings,
-        crate::settings::model::TabLayout::Sidebar
-            | crate::settings::model::TabLayout::SidebarHover
-            | crate::settings::model::TabLayout::Command
-    );
-    let direction = state
-        .tabs
-        .lock()
-        .ok()
-        .map(|manager| {
-            let snapshot = manager.snapshot();
-            let old = snapshot
-                .tabs
-                .iter()
-                .position(|tab| tab.webview_label == previous.label());
-            let new = snapshot
-                .tabs
-                .iter()
-                .position(|tab| tab.webview_label == next.label());
-            if matches!((old, new), (Some(old), Some(new)) if new < old) {
-                -1
-            } else {
-                1
-            }
-        })
-        .unwrap_or(1);
     let background = tab_motion_background(window, state);
 
     let _ = layout_webviews(window);
@@ -164,33 +129,21 @@ async fn prepare_tab_motion(
         next,
         generation,
         "prepare",
-        direction,
-        vertical,
         &background,
     );
     if prepared.is_err() || next.show().is_err() {
         return false;
     }
-    // Finish the outgoing animation only once the destination has confirmed
-    // its initial frame. If it fails, the previous page stays visible.
+    // Both pages start work on the same switch. Never wait for the destination
+    // to finish preparing before starting the exit.
+    if dispatch_tab_motion(previous, generation, "exit", &background).is_err() {
+        return false;
+    }
     let transition = async {
-        if !wait_for_entry.await.unwrap_or(false)
-            || state.tab_transition_gen.load(Ordering::SeqCst) != generation
-            || dispatch_tab_motion(
-                previous,
-                generation,
-                "exit",
-                direction,
-                vertical,
-                &background,
-            )
-            .is_err()
-        {
-            return false;
-        }
-        wait_for_exit.await.unwrap_or(false)
+        let (entered, exited) = tokio::join!(wait_for_entry, wait_for_exit);
+        entered.unwrap_or(false) && exited.unwrap_or(false)
     };
-    tokio::time::timeout(Duration::from_millis(400), transition)
+    tokio::time::timeout(Duration::from_millis(230), transition)
         .await
         .unwrap_or(false)
 }
@@ -199,46 +152,6 @@ fn tab_motion_background(window: &Window, state: &AppState) -> String {
     resolved_theme(window, state)
         .and_then(|theme| theme.tokens.get("--color-bg-solid").cloned())
         .unwrap_or_else(|| "#0f0f0f".to_string())
-}
-
-pub(crate) async fn prepare_loaded_tab_entry(
-    window: &Window,
-    state: &AppState,
-    webview: &tauri::Webview,
-) -> Option<u64> {
-    let (send, receive) = oneshot::channel();
-    let generation = {
-        let mut pending = state.tab_transition.lock().ok()?;
-        let change = pending.as_mut()?;
-        if change.incoming != webview.label()
-            || change.outgoing.is_some()
-            || change.in_prepared.is_some()
-        {
-            return None;
-        }
-        change.in_prepared = Some(send);
-        change.generation
-    };
-    let bg = tab_motion_background(window, state);
-    let queued = dispatch_tab_motion(webview, generation, "prepare", 1, true, &bg).is_ok();
-    let ready = queued
-        && matches!(
-            tokio::time::timeout(Duration::from_millis(220), receive).await,
-            Ok(Ok(true))
-        );
-    if let Ok(mut pending) = state.tab_transition.lock() {
-        if pending
-            .as_ref()
-            .is_some_and(|change| change.generation == generation)
-        {
-            *pending = None;
-        }
-    }
-    if ready && state.tab_transition_gen.load(Ordering::SeqCst) == generation {
-        return Some(generation);
-    }
-    finish_tab_motion(webview, generation, false);
-    None
 }
 
 fn resolved_theme(window: &Window, state: &AppState) -> Option<crate::theme::model::ResolvedTheme> {
@@ -279,13 +192,20 @@ fn sync_active_tab_ui(window: &Window, state: &AppState, tab: &TabState) {
     }
 }
 
-async fn ensure_tab_webview(window: &Window, state: &AppState, tab: &TabState) -> AppResult<()> {
+async fn ensure_tab_webview(
+    window: &Window,
+    state: &AppState,
+    tab: &TabState,
+    generation: u64,
+) -> AppResult<()> {
     if tab.needs_reload {
         if let Ok(mut painted) = state.painted_webviews.lock() {
             painted.remove(&tab.webview_label);
         }
         if let Some(existing) = window.get_webview(&tab.webview_label) {
-            let _ = existing.close();
+            #[cfg(windows)]
+            crate::window::webview_popups::unwatch_webview(&existing);
+            existing.close()?;
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
     }
@@ -295,6 +215,9 @@ async fn ensure_tab_webview(window: &Window, state: &AppState, tab: &TabState) -
         for attempt in 0..8 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            if !is_current_transition(window, state, generation, tab) {
+                return Ok(());
             }
             match create_tab_webview(window, tab, theme.as_ref()) {
                 Ok(()) => {
@@ -318,14 +241,55 @@ async fn ensure_tab_webview(window: &Window, state: &AppState, tab: &TabState) -
     Ok(())
 }
 
-fn sync_active_visibility(window: &Window, state: &AppState, label: &str) {
-    if let Some(wv) = window.get_webview(label) {
-        if state.youtube_visible.load(Ordering::SeqCst) {
-            let _ = wv.show();
-        } else {
-            let _ = wv.hide();
+/// Complete the swap only after the destination is ready. Keep the old surface
+/// behind it until the new one has been positioned and raised.
+pub(crate) fn reveal_surface(
+    window: &Window,
+    state: &AppState,
+    next: &tauri::Webview,
+    generation: u64,
+    animate: bool,
+) -> AppResult<()> {
+    if state.tab_transition_gen.load(Ordering::SeqCst) != generation
+        || active_youtube_label(window.app_handle()) != next.label()
+    {
+        finish_tab_motion(next, generation, false);
+        return Ok(());
+    }
+
+    // Queue playback while the old surface is still in front. A cold tab
+    // already transitions through the launcher cover and never runs this.
+    if animate {
+        finish_tab_motion(next, generation, true);
+    }
+    let visible = state.youtube_visible.load(Ordering::SeqCst);
+    if visible {
+        next.show()?;
+    } else {
+        next.hide()?;
+    }
+    if let Ok(mut target) = state.loading_target_label.lock() {
+        *target = None;
+    }
+    state.youtube_ready.store(true, Ordering::SeqCst);
+    let was_loading = state.youtube_loading.swap(false, Ordering::SeqCst);
+    let layout_result = layout_webviews(window);
+    for background in window.webviews() {
+        let label = background.label();
+        if label != next.label() && (label == "yt" || label.starts_with("yt-tab-")) {
+            let _ = background.hide();
         }
     }
+    if was_loading {
+        crate::window::layout::emit_loading(window, generation, false);
+    }
+    if visible && !state.launcher_route_active.load(Ordering::SeqCst)
+        && !state.ui_elevated.load(Ordering::SeqCst)
+        && !state.sidebar_peek.load(Ordering::SeqCst)
+    {
+        let _ = next.set_focus();
+    }
+    layout_result
 }
 
 fn is_current_transition(
@@ -415,70 +379,27 @@ async fn switch_active_surface(
             if motion_enabled && !animated {
                 finish_tab_motion(&next, generation, false);
             }
-            sync_active_visibility(window, state, &target.webview_label);
-            if let Ok(mut loading_target) = state.loading_target_label.lock() {
-                *loading_target = None;
-            }
-            state.youtube_ready.store(true, Ordering::SeqCst);
-            let was_loading = state.youtube_loading.swap(false, Ordering::SeqCst);
-            let _ = layout_webviews(window);
-            for background in window.webviews() {
-                let label = background.label();
-                if label != target.webview_label && (label == "yt" || label.starts_with("yt-tab-"))
-                {
-                    let _ = background.hide();
-                }
-            }
+            let result = reveal_surface(window, state, &next, generation, animated);
             if let Some(previous) = previous.filter(|_| motion_enabled) {
                 finish_tab_motion(&previous, generation, false);
             }
-            if animated {
-                finish_tab_motion(&next, generation, true);
-            }
-            if yt_visible
-                && !state.launcher_route_active.load(Ordering::SeqCst)
-                && !state.ui_elevated.load(Ordering::SeqCst)
-            {
-                let _ = next.set_focus();
-            }
-            if was_loading {
-                let _ = window
-                    .app_handle()
-                    .emit(crate::core::events::YOUTUBE_LOADING, false);
-            }
+            result?;
         }
     } else {
-        if prev_label
-            .as_deref()
-            .is_some_and(|label| label != target.webview_label)
-            && yt_visible
-            && !window.is_minimized().unwrap_or(false)
-            && state
-                .settings
-                .read()
-                .map(|s| s.snapshot().theme.motion)
-                .unwrap_or(true)
-        {
-            if let Ok(mut pending) = state.tab_transition.lock() {
-                if state.tab_transition_gen.load(Ordering::SeqCst) == generation {
-                    *pending = Some(NativeTabTransition {
-                        generation,
-                        outgoing: None,
-                        incoming: target.webview_label.clone(),
-                        out_finished: None,
-                        in_prepared: None,
-                    });
-                }
-            }
+        if !crate::window::layout::begin_youtube_surface_load(
+            window, state, &target.webview_label, generation,
+        ).await {
+            return Ok(());
         }
-        crate::window::layout::begin_youtube_surface_load(window, state, &target.webview_label);
-        ensure_tab_webview(window, state, target).await?;
+        ensure_tab_webview(window, state, target, generation).await?;
         if !is_current_transition(window, state, generation, target) {
             return Ok(());
         }
-        sync_active_visibility(window, state, &target.webview_label);
-        let _ = layout_webviews(window);
         if let Some(webview) = window.get_webview(&target.webview_label) {
+            if yt_visible {
+                webview.show()?;
+            }
+            layout_webviews(window)?;
             let _ = webview.eval(
                 "window.__ytdesktopReportSurfacePainted && window.__ytdesktopReportSurfacePainted();",
             );
@@ -1052,7 +973,7 @@ pub async fn tabs_clear_isolated_data(state: State<'_, AppState>) -> AppResult<u
                 .map(|t| t.id)
                 .collect()
         })
-        .unwrap_or_default();
+        .map_err(|_| AppError::State("tabs unavailable".into()))?;
 
     let dir = state.paths.isolated_tabs_dir.clone();
     let removed = tokio::task::spawn_blocking(move || -> u32 {
@@ -1060,7 +981,11 @@ pub async fn tabs_clear_isolated_data(state: State<'_, AppState>) -> AppResult<u
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if !active_isolated_ids.contains(&name) && std::fs::remove_dir_all(entry.path()).is_ok() {
+                if crate::core::paths::isolated_tab_number(&name).is_some()
+                    && !active_isolated_ids.contains(&name)
+                    && entry.file_type().is_ok_and(|ty| ty.is_dir())
+                    && std::fs::remove_dir_all(entry.path()).is_ok()
+                {
                     count += 1;
                 }
             }

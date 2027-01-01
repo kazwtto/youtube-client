@@ -11,6 +11,31 @@ export function isMotionEnabled(): boolean {
   return true;
 }
 
+export function animatePage(element: HTMLElement, phase: "in" | "out", from?: number): Animation {
+  const incoming = phase === "in";
+  const opacity = from ?? (incoming ? 0 : 1);
+  const animation = element.animate([{ opacity }, { opacity: incoming ? 1 : 0 }], {
+    duration: 210, easing: "cubic-bezier(.25,.1,.25,1)", fill: "both",
+  });
+  // Anchor to this navigation rather than a later compositor acknowledgment.
+  if (document.timeline.currentTime !== null) animation.startTime = document.timeline.currentTime;
+  return animation;
+}
+
+/** WebView2 can defer animation.finished when a sibling WebView takes focus. */
+export async function waitForMotion(animations: Animation[], limit = 260): Promise<void> {
+  if (!animations.length) return;
+  let timer: number | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(animations.map((animation) => animation.finished)),
+      new Promise<void>((resolve) => { timer = window.setTimeout(resolve, limit); }),
+    ]);
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function animateMotion(
   element: Element,
   keyframes: DOMKeyframesDefinition,

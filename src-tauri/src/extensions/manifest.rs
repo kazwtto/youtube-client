@@ -190,11 +190,12 @@ pub fn validate_id(id: &str) -> AppResult<()> {
     }
 }
 
-/// Validates a non-empty extension version.
+/// Chromium versions contain one to four numeric components.
 pub fn validate_version(version: &str) -> AppResult<()> {
-    let trimmed = version.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::Validation("invalid version: empty".into()));
+    for (index, part) in version.trim().split('.').enumerate() {
+        if index >= 4 || part.is_empty() || !part.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(AppError::Validation(format!("invalid version: {version}")));
+        }
     }
     Ok(())
 }

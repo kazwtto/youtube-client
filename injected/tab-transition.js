@@ -1,4 +1,4 @@
-(function (generation, phase, direction, vertical, background) {
+(function (generation, phase, background) {
   const current = window.__ytdesktopTabMotion;
   if (current && current.generation > generation) return;
   current?.cleanup();
@@ -13,14 +13,14 @@
   const fillPriority = root.style.getPropertyPriority("background-color");
   root.style.setProperty("background-color", background, "important");
   const appliedColor = root.style.getPropertyValue("background-color");
-  const offset = (pixels) => `translate${vertical ? "Y" : "X"}(${pixels * direction}px)`;
   const incoming = phase === "prepare";
   const animation = page.animate(incoming
-    ? [{ opacity: 0, transform: offset(9) }, { opacity: 1, transform: "none" }]
-    : [{ opacity: 1, transform: "none" }, { opacity: 0, transform: offset(-5) }],
-    { duration: incoming ? 170 : 110, easing: incoming ? "cubic-bezier(.16,1,.3,1)" : "ease-in", fill: "both" });
+    ? [{ opacity: 0.65 }, { opacity: 1 }]
+    : [{ opacity: 1 }, { opacity: 0.65 }],
+    { duration: incoming ? 135 : 95, easing: incoming ? "cubic-bezier(.16,1,.3,1)" : "ease-in", fill: "both" });
   const cleanup = () => {
     if (window.__ytdesktopTabMotion?.generation !== generation) return;
+    clearTimeout(watchdog);
     delete window.__ytdesktopTabMotion;
     animation.cancel();
     if (root.style.getPropertyValue("background-color") === appliedColor) {
@@ -30,6 +30,8 @@
   };
   const play = () => { animation.play(); animation.finished.then(cleanup, cleanup); };
   window.__ytdesktopTabMotion = { generation, cleanup, play };
+  // Also restore the page if a navigation interrupts the native handoff.
+  const watchdog = setTimeout(cleanup, 650);
   if (incoming) {
     animation.pause(); animation.currentTime = 0;
     requestAnimationFrame(() => requestAnimationFrame(() => {

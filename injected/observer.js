@@ -63,6 +63,12 @@
   let surfacePaintReported = false;
   let surfacePaintScheduled = false;
   let surfaceObserver = null;
+  let surfaceRetry;
+
+  function retrySurfaceReport(delay) {
+    window.clearTimeout(surfaceRetry);
+    surfaceRetry = window.setTimeout(scheduleSurfacePaintReport, delay);
+  }
 
   function isYoutubeHost() {
     const host = window.location.hostname;
@@ -70,15 +76,18 @@
   }
 
   function hasUsableSurface() {
-    const surface = document.querySelector("ytd-page-manager, ytm-app, ytmusic-app, [role='main'], main");
-    if (!surface || !surface.firstElementChild) return false;
-    const bounds = surface.getBoundingClientRect();
-    return bounds.width > 0 && bounds.height > 0;
+    const surfaces = document.querySelectorAll("ytd-page-manager, ytm-app, ytmusic-app, [role='main'], main, #movie_player, ytd-error-screen-renderer");
+    return Array.from(surfaces).some((surface) => {
+      if (!surface.firstElementChild) return false;
+      const bounds = surface.getBoundingClientRect();
+      return bounds.width > 0 && bounds.height > 0;
+    });
   }
 
   function scheduleSurfacePaintReport() {
     if (surfacePaintReported || surfacePaintScheduled) return;
     if (!isYoutubeHost()) return;
+    window.clearTimeout(surfaceRetry);
     surfacePaintScheduled = true;
 
     // Two animation frames give WebView2 a complete render opportunity after
@@ -87,9 +96,10 @@
       window.requestAnimationFrame(() => {
         surfacePaintScheduled = false;
         if (surfacePaintReported || !isYoutubeHost()) return;
-        if (document.visibilityState !== "visible" || !hasUsableSurface()) return;
-        if (!canInvoke()) {
-          window.setTimeout(scheduleSurfacePaintReport, 100);
+        if (document.visibilityState !== "visible") return;
+        if (!canInvoke() || !hasUsableSurface()) {
+          // A resize or late stylesheet can produce a frame without a DOM mutation.
+          retrySurfaceReport(250);
           return;
         }
 
@@ -97,13 +107,17 @@
         window.__TAURI_INTERNALS__
           .invoke("youtube_surface_painted")
           .then((completed) => {
-            if (completed) return;
+            if (completed) {
+              surfaceObserver?.disconnect();
+              surfaceObserver = null;
+              return;
+            }
             surfacePaintReported = false;
-            window.setTimeout(scheduleSurfacePaintReport, 100);
+            retrySurfaceReport(100);
           })
           .catch(() => {
             surfacePaintReported = false;
-            window.setTimeout(scheduleSurfacePaintReport, 100);
+            retrySurfaceReport(100);
           });
       });
     });
@@ -111,10 +125,8 @@
 
   window.__ytdesktopReportSurfacePainted = scheduleSurfacePaintReport;
   const startSurfaceObserver = () => {
-    if (!document.documentElement || surfaceObserver) return;
-    surfaceObserver = new MutationObserver(() => {
-      if (hasUsableSurface()) scheduleSurfacePaintReport();
-    });
+    if (surfacePaintReported || !document.documentElement || surfaceObserver) return;
+    surfaceObserver = new MutationObserver(scheduleSurfacePaintReport);
     surfaceObserver.observe(document.documentElement, { childList: true, subtree: true });
     scheduleSurfacePaintReport();
   };
@@ -125,9 +137,7 @@
   }
   document.addEventListener("visibilitychange", () => {
     if (!surfacePaintReported && document.visibilityState === "visible") {
-      surfacePaintScheduled = false;
       scheduleSurfacePaintReport();
-      window.__ytdesktopReportSurfacePainted();
     }
   });
 

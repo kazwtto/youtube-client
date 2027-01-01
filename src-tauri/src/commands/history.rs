@@ -4,6 +4,11 @@ use crate::core::error::AppResult;
 use crate::core::state::AppState;
 use crate::history::{HistoryEntry, HistoryQuery};
 
+pub(super) fn valid_video_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 32
+        && id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+}
+
 fn active_profile_id(state: &AppState) -> String {
     let independent = independent_history(state);
     state
@@ -35,12 +40,7 @@ pub async fn history_resume_position(
     state: State<'_, AppState>,
     video_id: String,
 ) -> AppResult<Option<f64>> {
-    let valid = !video_id.is_empty()
-        && video_id.len() <= 32
-        && video_id.chars().all(|character| {
-            character.is_ascii_alphanumeric() || character == '-' || character == '_'
-        });
-    if !valid {
+    if !valid_video_id(&video_id) {
         return Err(crate::core::error::AppError::Validation(format!(
             "invalid video id: {video_id}"
         )));
@@ -74,17 +74,22 @@ pub async fn history_clear(
     let resolved = profile_id.unwrap_or_else(|| active_profile_id(&state));
     state.history.clear(Some(&resolved)).await?;
 
-    if resolved == "all" {
-        let thumbnails_dir = state.paths.thumbnails_dir.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Ok(entries) = std::fs::read_dir(thumbnails_dir) {
-                for entry in entries.flatten() {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+    let retained = state.history.retained_thumbnails().await?;
+    let thumbnails = state.paths.thumbnails_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        for entry in std::fs::read_dir(thumbnails)?.flatten() {
+            let path = entry.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else { continue };
+            if path.extension().is_some_and(|ext| ext == "jpg")
+                && valid_video_id(id) && !retained.contains(id)
+            {
+                let _ = std::fs::remove_file(path);
             }
-        })
-        .await;
-    }
+        }
+        Ok::<_, std::io::Error>(())
+    })
+    .await
+    .map_err(|err| crate::core::error::AppError::Other(err.to_string()))??;
 
     Ok(())
 }
@@ -96,7 +101,14 @@ pub async fn history_delete(
     profile_id: Option<String>,
 ) -> AppResult<()> {
     let resolved = profile_id.unwrap_or_else(|| active_profile_id(&state));
-    state.history.delete(&id, Some(&resolved)).await?;
+    if state.history.delete(&id, Some(&resolved)).await? && valid_video_id(&id) {
+        let path = state.paths.thumbnails_dir.join(format!("{id}.jpg"));
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(error.into());
+            }
+        }
+    }
 
     Ok(())
 }

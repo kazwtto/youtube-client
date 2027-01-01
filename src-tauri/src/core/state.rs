@@ -70,7 +70,31 @@ impl AppState {
         let extensions = ExtensionService::new(paths.extensions_dir.clone());
         let rpc = RpcService::new(Some(app.clone()));
         let history = HistoryRepository::new(&paths.database_file);
-        let tabs = TabManager::load(paths.tabs_file.clone(), initial_url)?;
+        // Never assign a fresh isolated tab the directory of a closed account.
+        let mut profiles = Vec::new();
+        let mut profile_seq = 0;
+        for entry in std::fs::read_dir(&paths.isolated_tabs_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(id) = name.to_str() else { continue };
+            if let Some(number) = super::paths::isolated_tab_number(id) {
+                profile_seq = profile_seq.max(number);
+                profiles.push(entry.path());
+            }
+        }
+        let tabs = TabManager::load(paths.tabs_file.clone(), initial_url, profile_seq)?;
+        #[cfg(windows)]
+        {
+            profiles.retain(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|id| tabs.tab_by_id(id).is_none())
+            });
+            if !profiles.is_empty() {
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                    tokio::task::spawn_blocking(move || super::paths::trim_closed_tab_caches(profiles));
+                });
+            }
+        }
         let initial_target_label = tabs.active_tab().map(|t| t.webview_label.clone());
         let initial_auth_dir = paths.tab_webview_dir("tab-1", false);
 

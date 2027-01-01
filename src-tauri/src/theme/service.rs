@@ -69,28 +69,24 @@ impl ThemeService {
             let resizable =
                 !window.is_maximized().unwrap_or(false) && !window.is_fullscreen().unwrap_or(false);
 
-            match resolved.backdrop {
+            let material_active = match resolved.backdrop {
                 Backdrop::Mica => {
-                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
                     let _ = clear_acrylic(window);
-                    if apply_mica(window, Some(dark)).is_err() {
-                        let _ = clear_mica(window);
-                        let _ = window.set_background_color(Some(fallback_background(resolved)));
-                    }
+                    apply_mica(window, Some(dark)).is_ok()
                 }
                 Backdrop::Acrylic => {
-                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
                     let _ = clear_mica(window);
-                    if apply_acrylic(window, None).is_err() {
-                        let _ = clear_acrylic(window);
-                        let _ = window.set_background_color(Some(fallback_background(resolved)));
-                    }
+                    apply_acrylic(window, None).is_ok()
                 }
-                Backdrop::Solid => {
-                    let _ = clear_mica(window);
-                    let _ = clear_acrylic(window);
-                    let _ = window.set_background_color(Some(fallback_background(resolved)));
-                }
+                Backdrop::Solid => false,
+            };
+            if material_active && set_material_transparency(window, true) {
+                window.set_background_color(Some(Color(0, 0, 0, 0)))?;
+            } else {
+                window.set_background_color(Some(fallback_background(resolved)))?;
+                set_material_transparency(window, false);
+                let _ = clear_mica(window);
+                let _ = clear_acrylic(window);
             }
 
             if resizable {
@@ -148,6 +144,38 @@ impl ThemeService {
             }
         }
         Ok(())
+    }
+}
+
+/// Use the same client region as Tao, but allow an opaque window to be
+/// restored when the user switches back to Solid or a material is unavailable.
+#[cfg(windows)]
+fn set_material_transparency(window: &tauri::Window, enabled: bool) -> bool {
+    use windows::Win32::Graphics::{
+        Dwm::{DwmEnableBlurBehindWindow, DWM_BB_BLURREGION, DWM_BB_ENABLE, DWM_BLURBEHIND},
+        Gdi::{CreateRectRgn, DeleteObject},
+    };
+    let Ok(hwnd) = window.hwnd() else { return false };
+    let mut blur = DWM_BLURBEHIND {
+        dwFlags: DWM_BB_ENABLE,
+        fEnable: enabled.into(),
+        ..Default::default()
+    };
+    // SAFETY: the HWND belongs to this live window. DWM consumes the region
+    // synchronously. Release our only GDI handle on both success and failure.
+    unsafe {
+        if !enabled {
+            return DwmEnableBlurBehindWindow(hwnd, &blur).is_ok();
+        }
+        let region = CreateRectRgn(0, 0, -1, -1);
+        if region.0.is_null() {
+            return false;
+        }
+        blur.dwFlags |= DWM_BB_BLURREGION;
+        blur.hRgnBlur = region;
+        let applied = DwmEnableBlurBehindWindow(hwnd, &blur).is_ok();
+        let _ = DeleteObject(region.into());
+        applied
     }
 }
 

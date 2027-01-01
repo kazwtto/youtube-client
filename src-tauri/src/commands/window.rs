@@ -515,28 +515,23 @@ pub async fn youtube_surface_painted(
         return Ok(false);
     }
 
-    if let Ok(mut painted) = state.painted_webviews.lock() {
-        painted.insert(webview.label().to_string());
-    }
-
-    crate::commands::tabs::prepare_loaded_tab_entry(&window, &state, &webview).await;
-
-    webview.show()?;
-    state.youtube_ready.store(true, Ordering::SeqCst);
-
-    if let Ok(mut target) = state.loading_target_label.lock() {
-        if target.as_deref() == Some(webview.label()) {
-            *target = None;
+    let generation = state.tab_transition_gen.load(Ordering::SeqCst);
+    let loading = state.youtube_loading.load(Ordering::SeqCst);
+    if loading {
+        let matches_target = state.loading_target_label.lock()
+            .map_err(|_| AppError::State("loading target unavailable".into()))?
+            .as_deref() == Some(webview.label());
+        if !matches_target {
+            return Ok(false);
         }
-    }
-    if state.youtube_loading.swap(false, Ordering::SeqCst) {
-        let _ = crate::window::layout::layout_webviews(&window);
-        let _ = webview.set_focus();
-        let _ = window
-            .app_handle()
-            .emit(crate::core::events::YOUTUBE_LOADING, false);
-    }
 
+        // The launcher has already started the transition. Reveal the
+        // first painted frame underneath it without animating the new DOM.
+        crate::commands::tabs::reveal_surface(&window, &state, &webview, generation, false)?;
+    }
+    if let Ok(mut painted) = state.painted_webviews.lock() {
+        painted.insert(webview.label().to_owned());
+    }
     Ok(true)
 }
 

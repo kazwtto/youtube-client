@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
@@ -14,13 +15,16 @@ use super::model::{HistoryEntry, HistoryQuery, WatchEventInput};
 #[derive(Clone)]
 pub struct HistoryRepository {
     path: std::path::PathBuf,
-    pool: OnceCell<SqlitePool>,
+    pool: Arc<OnceCell<SqlitePool>>,
 }
 
 impl HistoryRepository {
     /// Defers opening SQLite and applying migrations until history is first used.
     pub fn new(path: &Path) -> Self {
-        Self { path: path.to_path_buf(), pool: OnceCell::new() }
+        Self {
+            path: path.to_path_buf(),
+            pool: Arc::new(OnceCell::new()),
+        }
     }
 
     /// Compatibility constructor; database work is lazy despite being async.
@@ -29,27 +33,47 @@ impl HistoryRepository {
     }
 
     async fn pool(&self) -> AppResult<&SqlitePool> {
-        self.pool.get_or_try_init(|| async {
-        let options = SqliteConnectOptions::new()
-            .filename(&self.path)
-            .create_if_missing(true)
-            .foreign_keys(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Normal)
-            .busy_timeout(Duration::from_secs(5));
+        self.pool
+            .get_or_try_init(|| async {
+                let options = SqliteConnectOptions::new()
+                    .filename(&self.path)
+                    .create_if_missing(true)
+                    .foreign_keys(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .pragma("wal_autocheckpoint", "128")
+                    .pragma("journal_size_limit", "524288")
+                    .synchronous(SqliteSynchronous::Normal)
+                    .busy_timeout(Duration::from_secs(5));
 
-        let pool = SqlitePoolOptions::new()
-            .max_connections(5)
-            .connect_with(options)
-            .await?;
+                let pool = SqlitePoolOptions::new()
+                    .max_connections(3)
+                    .connect_with(options)
+                    .await?;
 
-        sqlx::migrate!("./src/history/migrations")
-            .run(&pool)
+                sqlx::migrate!("./src/history/migrations")
+                    .run(&pool)
+                    .await
+                    .map_err(|error| AppError::Database(error.to_string()))?;
+
+                Self::compact_if_needed(&pool).await;
+                Ok(pool)
+            })
             .await
-            .map_err(|error| AppError::Database(error.to_string()))?;
+    }
 
-        Ok(pool)
-        }).await.map_err(|error: AppError| error)
+    async fn compact_if_needed(pool: &SqlitePool) {
+        // Reclaim space after a migration or bulk deletion, never on progress writes.
+        // A busy database or a full disk must not prevent history from opening.
+        let pages = sqlx::query_as::<_, (i64, i64)>(
+            "SELECT freelist_count, page_count FROM pragma_freelist_count, pragma_page_count",
+        )
+        .fetch_one(pool)
+        .await;
+        if let Ok((free, total)) = pages {
+            if free >= 8 && free * 5 >= total {
+                let _ = sqlx::query("VACUUM").execute(pool).await;
+            }
+        }
     }
 
     /// Lists history aggregated by video, with optional title/channel search and profile scope.
@@ -178,6 +202,7 @@ impl HistoryRepository {
     pub async fn record(&self, event: WatchEventInput) -> AppResult<()> {
         let pool = self.pool().await?;
         let watched_at = event.watched_at.unwrap_or_else(now_millis);
+        let mut tx = pool.begin().await?;
 
         sqlx::query(
             r#"
@@ -197,7 +222,7 @@ impl HistoryRepository {
         .bind(event.duration_secs)
         .bind(&event.thumbnail_url)
         .bind(watched_at)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
         sqlx::query(
@@ -213,8 +238,9 @@ impl HistoryRepository {
         .bind(event.watched_secs.unwrap_or_default())
         .bind(&event.session_key)
         .bind(&event.profile_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
 
         Ok(())
     }
@@ -233,7 +259,9 @@ impl HistoryRepository {
             UPDATE videos SET title = ?1, channel = ?2,
                 duration_secs = COALESCE(?3, duration_secs),
                 thumbnail_path = COALESCE(thumbnail_path, ?4), updated_at = ?5
-            WHERE id = ?6
+            WHERE id = ?6 AND (title IS NOT ?1 OR channel IS NOT ?2
+                OR duration_secs IS NOT COALESCE(?3, duration_secs)
+                OR (thumbnail_path IS NULL AND ?4 IS NOT NULL))
             "#,
         )
         .bind(&event.title)
@@ -266,7 +294,7 @@ impl HistoryRepository {
 
         for event in events {
             let watched_at = event.watched_at.unwrap_or_else(now_millis);
-            let inserted = sqlx::query(
+            sqlx::query(
                 r#"
                 INSERT INTO videos (id, title, channel, duration_secs, thumbnail_path, updated_at)
                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -282,18 +310,20 @@ impl HistoryRepository {
             .execute(&mut *tx)
             .await?;
 
-            if inserted.rows_affected() == 0 {
-                continue;
-            }
-
-            sqlx::query(
-                "INSERT INTO watch_events (video_id, watched_at, position_secs, completed, profile_id) VALUES (?1, ?2, 0.0, 0, ?3)",
+            let inserted = sqlx::query(
+                "INSERT INTO watch_events (video_id, watched_at, profile_id)
+                 SELECT ?1, ?2, ?3 WHERE NOT EXISTS (
+                     SELECT 1 FROM watch_events WHERE video_id = ?1 AND profile_id = ?3
+                 )",
             )
             .bind(&event.video_id)
             .bind(watched_at)
             .bind(&event.profile_id)
             .execute(&mut *tx)
             .await?;
+            if inserted.rows_affected() == 0 {
+                continue;
+            }
             imported += 1;
         }
 
@@ -302,7 +332,7 @@ impl HistoryRepository {
     }
 
     /// Removes a video's events for a profile (or all profiles) and prunes orphan video metadata.
-    pub async fn delete(&self, id: &str, profile_id: Option<&str>) -> AppResult<()> {
+    pub async fn delete(&self, id: &str, profile_id: Option<&str>) -> AppResult<bool> {
         let pool = self.pool().await?;
         if let Some(pid) = profile_id.filter(|value| !value.is_empty() && *value != "all") {
             let mut tx = pool.begin().await?;
@@ -311,20 +341,21 @@ impl HistoryRepository {
                 .bind(pid)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query(
+            let deleted = sqlx::query(
                 "DELETE FROM videos WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM watch_events WHERE video_id = ?1)",
             )
             .bind(id)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
+            Ok(deleted.rows_affected() > 0)
         } else {
-            sqlx::query("DELETE FROM videos WHERE id = ?1")
+            let deleted = sqlx::query("DELETE FROM videos WHERE id = ?1")
                 .bind(id)
                 .execute(pool)
                 .await?;
+            Ok(deleted.rows_affected() > 0)
         }
-        Ok(())
     }
 
     /// Clears history for a profile (or all profiles) and prunes orphan video metadata.
@@ -343,14 +374,20 @@ impl HistoryRepository {
             .await?;
             tx.commit().await?;
         } else {
-            sqlx::query("DELETE FROM watch_events")
-                .execute(pool)
-                .await?;
+            // Foreign keys cascade to watch_events within the same statement.
             sqlx::query("DELETE FROM videos")
                 .execute(pool)
                 .await?;
         }
+        Self::compact_if_needed(pool).await;
         Ok(())
+    }
+
+    pub async fn retained_thumbnails(&self) -> AppResult<std::collections::HashSet<String>> {
+        let ids = sqlx::query_scalar::<_, String>("SELECT id FROM videos")
+            .fetch_all(self.pool().await?)
+            .await?;
+        Ok(ids.into_iter().collect())
     }
 }
 
@@ -499,6 +536,26 @@ mod tests {
 
         drop(repository);
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[tokio::test]
+    async fn import_and_thumbnail_lifetime_are_profile_scoped() -> AppResult<()> {
+        let path = temp_db("profile-import");
+        let repository = HistoryRepository::new(&path);
+        let other = repository.clone();
+        let shared = event("abc", "Same", "Channel", None, 1_000);
+        let mut isolated = shared.clone();
+        isolated.profile_id = "isolated".into();
+        repository.record(isolated).await?;
+        assert!(other.pool.initialized());
+        assert_eq!(other.import_browser_history(vec![shared.clone(), shared]).await?, 1);
+        assert!(!repository.delete("abc", Some("default")).await?);
+        assert!(repository.retained_thumbnails().await?.contains("abc"));
+        assert!(repository.delete("abc", Some("isolated")).await?);
+        assert!(repository.retained_thumbnails().await?.is_empty());
+        repository.pool().await?.close().await;
+        std::fs::remove_dir_all(path.parent().expect("test directory"))?;
+        Ok(())
     }
 
     #[tokio::test]

@@ -41,10 +41,18 @@ pub fn run() {
             // WebView2 reads this variable when the first environment is
             // created, so it must be set before the window is built. It only
             // takes effect after a restart, which the settings page explains.
-            if !settings.general.hardware_acceleration
-                && std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none()
+            #[cfg(windows)]
             {
-                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu");
+                let mut args = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+                    .unwrap_or_default();
+                if !settings.general.hardware_acceleration && !args.contains("--disable-gpu") {
+                    args.push_str(" --disable-gpu");
+                }
+                // WebView2 creates a separate HTTP cache for each isolated profile.
+                if !args.contains("--disk-cache-size") {
+                    args.push_str(" --disk-cache-size=33554432");
+                }
+                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args.trim());
             }
 
             let webview_data_dir = state.paths.webview_data_dir.clone();

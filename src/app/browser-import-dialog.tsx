@@ -3,6 +3,7 @@ import { Portal, render } from "solid-js/web";
 
 import { t } from "../i18n";
 import { api, type BrowserDataSource } from "../lib/api";
+import { setUiElevationSource } from "../lib/elevation";
 
 const FIRST_RUN_PROMPT_KEY = "yt_browser_import_prompted_v2";
 
@@ -34,36 +35,17 @@ function BrowserImportDialog() {
   let operation = 0;
   let dialog!: HTMLDialogElement;
   let openingTrigger: HTMLElement | null = null;
-  let restoreYoutubeOnClose = false;
   let markFirstLaunchPromptOnClose = false;
 
   const selectedSource = () => sources().find((source) => source.id === selectedBrowser());
 
-  const setYoutubeVisible = async (visible: boolean): Promise<boolean> => {
-    for (let attempt = 0; attempt < 6; attempt += 1) {
-      try {
-        await api.setWebviewVisible("yt", visible);
-        return true;
-      } catch (error) {
-        if (attempt === 5) {
-          console.error(error);
-          return false;
-        }
-        await new Promise((resolve) => window.setTimeout(resolve, 150));
-      }
-    }
-    return false;
-  };
-
-  const showDialog = async (
+  const showDialog = (
     found: BrowserDataSource[],
     error = false,
-    hideYoutube = false,
     firstLaunchPrompt = false,
-  ): Promise<void> => {
-    if (hideYoutube) {
-      restoreYoutubeOnClose = await setYoutubeVisible(false);
-    }
+  ): void => {
+    // Let the first YouTube frame paint behind the modal.
+    setUiElevationSource("browser-import", true);
     const preferred = found.find((source) => source.isDefault) ?? found[0];
     setSources(found);
     setSelectedBrowser(preferred?.id ?? "");
@@ -87,10 +69,10 @@ function BrowserImportDialog() {
         if (wasPrompted()) return;
         if (found.length === 0) return;
       }
-      await showDialog(found, false, firstLaunch, firstLaunch);
+      showDialog(found, false, firstLaunch);
     } catch (error) {
       console.error(error);
-      await showDialog([], true, firstLaunch, firstLaunch);
+      showDialog([], true, firstLaunch);
     }
   };
 
@@ -106,10 +88,7 @@ function BrowserImportDialog() {
       markPrompted();
       markFirstLaunchPromptOnClose = false;
     }
-    if (restoreYoutubeOnClose) {
-      restoreYoutubeOnClose = false;
-      void setYoutubeVisible(true);
-    }
+    setUiElevationSource("browser-import", false);
   };
 
   const importSelected = async (): Promise<void> => {
@@ -158,6 +137,7 @@ function BrowserImportDialog() {
     if (!wasPrompted()) void detectAndShow(true);
     onCleanup(() => {
       operation += 1;
+      setUiElevationSource("browser-import", false);
       document.removeEventListener("app:browser-import", onImportRequest);
     });
   });
@@ -169,6 +149,7 @@ function BrowserImportDialog() {
           class="yt-modal browser-import-dialog"
           aria-label={t("settings.browserImportTitle")}
           ref={dialog}
+          onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}
           onCancel={(event) => { event.preventDefault(); close(); }}
           onClose={() => { if (open()) close(); }}
           onClick={(event) => { if (event.target === event.currentTarget) close(); }}

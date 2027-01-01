@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tauri::webview::{PermissionKind, PermissionResponse, WebviewBuilder};
 use tauri::window::Color;
-use tauri::{App, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, Window, WindowEvent};
+use tauri::{App, Emitter, LogicalPosition, LogicalSize, Manager, Listener, WebviewUrl, Window, WindowEvent};
 
 use crate::core::error::{AppError, AppResult};
 use crate::core::state::AppState;
@@ -54,10 +54,35 @@ pub fn setup(
         .inner_size(width, height)
         .min_inner_size(520.0, 420.0)
         .decorations(false)
-        .transparent(true)
+        // The top-level window must survive child HWND redraws. ThemeService
+        // opts into DWM transparency only after a native material succeeds.
+        .transparent(false)
+        .background_color(Color(15, 15, 15, 255))
         .visible(false)
         .maximized(window_settings.maximized)
         .build()?;
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Dwm::{
+            DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+        };
+        // DWM's maximize/restore animation can briefly expose the desktop
+        // between child HWND resizes. Only opt this window out of that effect.
+        let disabled = 1i32;
+        let hwnd = window.hwnd()?;
+        // SAFETY: DWM reads a BOOL synchronously from a live stack variable.
+        if let Err(error) = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                std::ptr::addr_of!(disabled).cast(),
+                std::mem::size_of_val(&disabled) as u32,
+            )
+        } {
+            eprintln!("Could not disable native window transitions: {error}");
+        }
+    }
 
     let ui = WebviewBuilder::new(UI_WEBVIEW_LABEL, WebviewUrl::App("index.html".into()))
         .data_directory(webview_data_dir.join("ui"))
@@ -130,7 +155,7 @@ pub fn chrome_insets(window: &Window) -> (f64, f64, f64) {
         .inner_size()
         .ok()
         .zip(window.scale_factor().ok())
-        .map(|(size, scale)| (size.width as f64 / scale.max(0.0001)) < 720.0)
+        .map(|(size, scale)| (size.width as f64 / scale.max(0.0001)) <= 720.0)
         .unwrap_or(false);
     let left = match tabs.layout {
         TabLayout::Sidebar => {
@@ -272,20 +297,19 @@ pub async fn reload_youtube(
         })
         .ok_or_else(|| AppError::State("active tab unavailable".into()))?;
 
-    if let Some(state) = window.app_handle().try_state::<AppState>() {
-        state.youtube_loading.store(true, std::sync::atomic::Ordering::SeqCst);
-        state.youtube_ready.store(false, std::sync::atomic::Ordering::SeqCst);
-        if let Ok(mut target) = state.loading_target_label.lock() {
-            *target = Some(active_tab.webview_label.clone());
-        }
-        let _ = window.app_handle().emit(crate::core::events::YOUTUBE_LOADING, true);
-        if let Ok(mut painted) = state.painted_webviews.lock() {
-            painted.clear();
-        }
+    let state = window.state::<AppState>();
+    crate::commands::tabs::cancel_tab_motion(window, &state);
+    let generation = state.tab_transition_gen.load(Ordering::SeqCst);
+    if !begin_youtube_surface_load(window, &state, &active_tab.webview_label, generation).await {
+        return Ok(());
+    }
+    if let Ok(mut painted) = state.painted_webviews.lock() {
+        painted.clear();
     }
     if let Some(existing) = window.get_webview(&active_tab.webview_label) {
-        let _ = layout_webviews(window);
-        let _ = existing.close();
+        #[cfg(windows)]
+        super::webview_popups::unwatch_webview(&existing);
+        existing.close()?;
     }
 
     let theme = current_theme(window);
@@ -293,6 +317,11 @@ pub async fn reload_youtube(
     for attempt in 0..10 {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if state.tab_transition_gen.load(Ordering::SeqCst) != generation
+            || active_youtube_label(window.app_handle()) != active_tab.webview_label
+        {
+            return Ok(());
         }
 
         match create_tab_webview(window, &active_tab, theme.as_ref()) {
@@ -426,6 +455,10 @@ fn create_youtube_webview_with_dir(
     theme: Option<&ResolvedTheme>,
 ) -> AppResult<()> {
     let (position, size) = youtube_bounds(window)?;
+    // Wry creates a visible HWND at the top of its siblings. Stage it outside
+    // the client until the launcher is back in front, including on reload.
+    #[cfg(windows)]
+    let position = LogicalPosition::new(-size.width - 1.0, position.y);
 
     // The resolved theme is embedded in the initialization script: the script
     // runs before the page is parsed, so the transparent/themed stylesheet is
@@ -482,7 +515,8 @@ fn create_youtube_webview_with_dir(
         Some(resolved) if resolved.backdrop == crate::theme::model::Backdrop::Solid => {
             crate::theme::service::fallback_background(resolved)
         }
-        _ => Color(0, 0, 0, 0),
+        Some(_) => Color(0, 0, 0, 0),
+        None => Color(15, 15, 15, 255),
     };
     #[cfg(not(windows))]
     let webview_bg = Color(0, 0, 0, 0);
@@ -491,6 +525,7 @@ fn create_youtube_webview_with_dir(
         let mut builder =
             WebviewBuilder::new(&webview_label, WebviewUrl::External(url.clone()))
                 .data_directory(data_dir.to_path_buf())
+                .focused(false)
                 // Opaque in Solid backdrop so navigation/compositor redraws never
                 // expose a transparent hole; transparent in Mica/Acrylic so the
                 // native material shows through.
@@ -624,20 +659,18 @@ fn create_youtube_webview_with_dir(
     };
     #[cfg(windows)]
     super::webview_popups::watch(window, &webview);
+    if active_youtube_label(window.app_handle()) == label {
+        #[cfg(windows)]
+        set_ui_webview_z_order(window, true)?;
+        sync_youtube_webview_bounds(window, &webview)?;
+    } else {
+        webview.hide()?;
+    }
     if muted {
         let _ = set_webview_muted(window, &webview_label, true);
     }
 
     Ok(())
-}
-
-/// Records the startup-cover state shared with the launcher webview.
-fn set_loading(app: &tauri::AppHandle, loading: bool) {
-    if let Some(state) = app.try_state::<crate::core::state::AppState>() {
-        state
-            .youtube_loading
-            .store(loading, std::sync::atomic::Ordering::SeqCst);
-    }
 }
 
 /// Computes the YouTube webview position and size for the current window.
@@ -657,30 +690,46 @@ fn youtube_bounds(window: &Window) -> AppResult<(LogicalPosition<f64>, LogicalSi
 /// Aligns a single YouTube tab webview to the current content bounds.
 pub fn sync_youtube_webview_bounds(window: &Window, webview: &tauri::Webview) -> AppResult<()> {
     let (yt_pos, yt_size) = youtube_bounds(window)?;
-    webview.set_position(yt_pos)?;
-    webview.set_size(yt_size)?;
+    webview.set_bounds(tauri::Rect {
+        position: yt_pos.into(),
+        size: yt_size.into(),
+    })?;
     Ok(())
 }
 
 /// Repositions the webviews according to the current window size and elevation state.
 pub fn layout_webviews(window: &Window) -> AppResult<()> {
+    update_webview_layout(window, true)
+}
+
+fn update_webview_layout(window: &Window, reorder: bool) -> AppResult<()> {
     let scale = window.scale_factor()?.max(0.0001);
     let size = window.inner_size()?;
+    if size.width == 0 || size.height == 0 {
+        return Ok(());
+    }
     let width = size.width as f64 / scale;
     let height = size.height as f64 / scale;
     let (left, top, bottom) = chrome_insets(window);
-    let yt_pos = LogicalPosition::new(left, top);
-    let yt_size = LogicalSize::new((width - left).max(0.0), (height - top - bottom).max(0.0));
-
+    let bounds = tauri::Rect {
+        position: LogicalPosition::new(left, top).into(),
+        size: LogicalSize::new((width - left).max(0.0), (height - top - bottom).max(0.0)).into(),
+    };
     if let Some(ui) = window.get_webview(UI_WEBVIEW_LABEL) {
-        ui.set_position(LogicalPosition::new(0.0, 0.0))?;
-        ui.set_size(LogicalSize::new(width.max(0.0), height.max(0.0)))?;
+        ui.set_bounds(tauri::Rect {
+            position: LogicalPosition::new(0.0, 0.0).into(),
+            size: size.into(),
+        })?;
     }
 
-        let active_label = active_youtube_label(window.app_handle());
+    let active_label = active_youtube_label(window.app_handle());
+    let outgoing = window.app_handle().try_state::<AppState>()
+        .and_then(|state| crate::commands::tabs::transitioning_youtube_label(&state));
     if let Some(youtube) = window.get_webview(&active_label) {
-        youtube.set_position(yt_pos)?;
-        youtube.set_size(yt_size)?;
+        youtube.set_bounds(bounds)?;
+    }
+    if let Some(previous) = outgoing.as_deref().and_then(|label| window.get_webview(label)) {
+        previous.set_bounds(bounds)?;
     }
 
     let (is_floating, dock_peek) = window
@@ -713,6 +762,9 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
         }
     }
 
+    if !reorder {
+        return Ok(());
+    }
     #[cfg(target_os = "windows")]
     {
         let (elevated, ui_elevated, youtube_loading) = window
@@ -729,11 +781,7 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
                 (elev, ui_el, yt_load)
             })
             .unwrap_or((false, false, false));
-        let active_label = window
-            .app_handle()
-            .try_state::<AppState>()
-            .and_then(|state| crate::commands::tabs::transitioning_youtube_label(&state))
-            .unwrap_or_else(|| active_youtube_label(window.app_handle()));
+        let active_label = outgoing.unwrap_or(active_label);
         if !elevated {
             let _ = bring_webview_to_front(window, &active_label);
         }
@@ -746,27 +794,53 @@ pub fn layout_webviews(window: &Window) -> AppResult<()> {
     Ok(())
 }
 
-pub(crate) fn begin_youtube_surface_load(window: &Window, state: &AppState, label: &str) {
-    state.youtube_ready.store(false, std::sync::atomic::Ordering::SeqCst);
-    state.youtube_loading.store(true, std::sync::atomic::Ordering::SeqCst);
+pub(crate) fn emit_loading(window: &Window, generation: u64, loading: bool) {
+    let _ = window.app_handle().emit_to(
+        UI_WEBVIEW_LABEL,
+        crate::core::events::YOUTUBE_LOADING,
+        serde_json::json!({ "loading": loading, "generation": generation }),
+    );
+}
+
+pub(crate) async fn begin_youtube_surface_load(
+    window: &Window,
+    state: &AppState,
+    label: &str,
+    generation: u64,
+) -> bool {
+    let app = window.app_handle();
+    let current = || state.tab_transition_gen.load(Ordering::SeqCst) == generation
+        && active_youtube_label(app) == label;
+    if !current() {
+        return false;
+    }
+    state.youtube_ready.store(false, Ordering::SeqCst);
+    state.youtube_loading.store(true, Ordering::SeqCst);
     if let Ok(mut target) = state.loading_target_label.lock() {
         *target = Some(label.to_owned());
     }
+    let (painted, wait) = tokio::sync::oneshot::channel();
+    let listener = app.once(format!("youtube://cover-ready-{generation}"), move |_| {
+        let _ = painted.send(());
+    });
+    // Raise the transparent UI over the old surface before the cover starts.
+    // The active tab is only created or replaced after the cover is opaque.
+    #[cfg(windows)]
+    let _ = set_ui_webview_z_order(window, true);
+    emit_loading(window, generation, true);
+    // A suspended or minimized launcher must never block a tab operation.
+    let _ = tokio::time::timeout(Duration::from_millis(320), wait).await;
+    app.unlisten(listener);
+    if !current() {
+        return false;
+    }
     let _ = layout_webviews(window);
-    let _ = window.app_handle().emit(crate::core::events::YOUTUBE_LOADING, true);
+    true
 }
 
 pub fn layout_active_youtube_only(window: &Window) -> AppResult<()> {
-    let scale = window.scale_factor()?.max(0.0001);
-    let size = window.inner_size()?;
-    let width = size.width as f64 / scale;
-    let height = size.height as f64 / scale;
-    let (left, top, bottom) = chrome_insets(window);
-    let yt_pos = LogicalPosition::new(left, top);
-    let yt_size = LogicalSize::new((width - left).max(0.0), (height - top - bottom).max(0.0));
     if let Some(youtube) = active_youtube_webview(window) {
-        youtube.set_position(yt_pos)?;
-        youtube.set_size(yt_size)?;
+        sync_youtube_webview_bounds(window, &youtube)?;
     }
     Ok(())
 }
@@ -843,23 +917,30 @@ fn observe_window(window: &Window) {
     window.on_window_event(move |event| match event {
         #[cfg(windows)]
         WindowEvent::Destroyed => super::webview_popups::unwatch(&handle),
-        WindowEvent::Resized(_)
-        | WindowEvent::Moved(_)
-        | WindowEvent::ScaleFactorChanged { .. } => {
-            let _ = layout_webviews(&handle);
+        WindowEvent::Moved(_) => sync_auth_modal_position(&handle),
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+            if handle.is_minimized().unwrap_or(false) {
+                return;
+            }
+            let _ = update_webview_layout(&handle, false);
             remember_window_size(&handle);
             sync_auth_modal_position(&handle);
 
             // Restoring the window brings the page back; the mini player is no
             // longer needed. Focus alone is unreliable here because the mini
             // player is always on top.
-            if !handle.is_minimized().unwrap_or(true) {
-                close_pip(&handle.app_handle());
+            if handle.get_webview_window(PIP_WINDOW_LABEL).is_some() {
+                close_pip(handle.app_handle());
             }
         }
         WindowEvent::CloseRequested { .. } => {
             persist_window_state(&handle);
             if let Some(state) = handle.app_handle().try_state::<AppState>() {
+                if let Ok(tabs) = state.tabs.lock() {
+                    if let Err(error) = tabs.save_now() {
+                        eprintln!("Failed to flush tabs on close: {error}");
+                    }
+                }
                 state.native_pip_active.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             set_native_pip_taskbar(&handle.app_handle(), false);
@@ -1295,7 +1376,7 @@ pub fn open_pip(app: &tauri::AppHandle) -> AppResult<()> {
         PIP_WINDOW_LABEL,
         tauri::WebviewUrl::App("pip.html".into()),
     )
-    .title(format!("Mini player � {video_id}"))
+    .title(format!("Mini player ï¿½ {video_id}"))
     .inner_size(width, height)
     .min_inner_size(320.0, 180.0)
     .decorations(false)

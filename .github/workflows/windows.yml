@@ -1,0 +1,46 @@
+name: Windows build
+
+on:
+  push:
+    branches: [migration/solidjs]
+    paths:
+      - src-tauri/tauri.conf.json
+      - .github/workflows/windows.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci --no-audit --no-fund
+      - run: npm run typecheck
+      - run: node --test tests/tab-transition.test.mjs
+      - run: npm run tauri -- build --bundles nsis -- --locked
+      - name: Verify and collect Windows binaries
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $app = Get-Item src-tauri/target/release/yt-desktop.exe
+          if ($app.VersionInfo.ProductVersion -notlike "$version*") { throw "Unexpected application version" }
+          $installer = @(Get-Item src-tauri/target/release/bundle/nsis/*_x64-setup.exe)
+          if ($installer.Count -ne 1) { throw "Expected one x64 installer" }
+          New-Item -ItemType Directory -Path release
+          Copy-Item -LiteralPath $app.FullName -Destination "release/YouTube-Client-$version-x64.exe"
+          Copy-Item -LiteralPath $installer[0].FullName -Destination "release/YouTube-Client-$version-x64-setup.exe"
+          Get-FileHash release/*.exe | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: release/*.exe
+          if-no-files-found: error
+          retention-days: 7
